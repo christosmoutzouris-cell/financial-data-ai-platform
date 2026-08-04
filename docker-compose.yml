@@ -59,7 +59,7 @@ services:
   # ── PostgreSQL ─────────────────────────────────────────────────────────────
   # Η βάση δεδομένων. Ο consumer γράφει εδώ κάθε τιμή που διαβάζει από Kafka.
   postgres:
-    image: postgres:16
+    image: pgvector/pgvector:pg16
     container_name: finsight-postgres
     env_file: .env
     ports:
@@ -175,6 +175,10 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__WEBSERVER__SECRET_KEY: "finsight-secret-key-2026"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB}
+      
     volumes:
       - ./dags:/opt/airflow/dags
       - ./spark_jobs:/opt/spark_jobs

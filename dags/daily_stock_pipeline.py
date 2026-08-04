@@ -66,8 +66,20 @@ def fetch_daily_data(**context):
             if hist.empty:
                 print(f"WARNING: {symbol} — κενά δεδομένα")
                 continue
-
+                
+            
             last = hist.iloc[-1]
+            
+            daily_return = 0.0
+            
+            if last["Open"] and float(last["Open"]) > 0:
+                        
+                daily_return = round(
+                        
+                    (float(last["Close"]) - float(last["Open"])) / float(last["Open"]) * 100, 4
+                        
+                )
+            
             record = {
                 "symbol":         symbol,
                 "date":           execution_date,

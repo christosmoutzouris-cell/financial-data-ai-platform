@@ -1,154 +1,248 @@
-# FinSight AI — Financial Data Engineering Platform
+# FinSight AI
 
-End-to-end data engineering project με streaming, batch processing, και AI.
+An end-to-end **financial data engineering + AI platform**, built from scratch as a self-directed learning project covering the full modern data stack: real-time streaming, orchestration, distributed processing, SQL transformations, machine learning, and LLM-powered retrieval-augmented generation (RAG) with autonomous agents.
 
-## Stack
-- **Streaming**: Apache Kafka + Python Producer/Consumer
-- **Orchestration**: Apache Airflow
-- **Processing**: Apache Spark (Medallion Architecture)
-- **Transformations**: dbt
-- **Storage**: PostgreSQL
-- **Container**: Docker Compose
+> Built to learn Kafka, Spark, Airflow, dbt, PyTorch, vector databases, and LLM engineering — the technologies most in demand for Data/AI Engineer roles in Europe.
+
+---
 
 ## Architecture
+
+```
 Yahoo Finance API
+      │
+      ▼
+[Kafka Producer] ──► [Kafka] ──► [Kafka Consumer]
+                                       │
+                                       ▼
+                              PostgreSQL (Bronze)
+                                       │
+                      Airflow DAG (nightly, weekdays)
+                      ├── Spark: Bronze → Silver → Gold
+                      ├── dbt: SQL transformations + tests
+                      ├── Sentiment Analysis (rule-based + NN)
+                      ├── Neural Networks (sentiment + price direction)
+                      ├── LSTM price prediction + evaluation
+                      ├── RAG ingestion → pgvector (document_chunks)
+                      └── LLM reports (Ollama / Llama 3.2) + RAG answer
+                                       │
+                                       ▼
+                        FastAPI REST API (:8088)
+                        ├── CRUD endpoints (symbols, prices, sentiment, predictions)
+                        ├── /rag/query, /rag/query/{symbol}  — RAG Q&A
+                        └── /agent/query                     — LangGraph tool-using agent
+```
 
-↓
+---
 
-Kafka Producer → Kafka → Kafka Consumer
+## Features
 
-↓
+- **Real-time streaming** — Kafka producer/consumer pipeline pulling live prices via `yfinance`
+- **Orchestration** — Airflow DAGs with retries, dependencies, and nightly scheduling
+- **Medallion architecture** — Bronze → Silver → Gold layers in Spark
+- **SQL transformations** — dbt models, tests, and auto-generated documentation
+- **Machine learning** — LSTM price prediction, feedforward NN for price direction, NN + rule-based sentiment classifiers
+- **Local LLM reports** — Ollama (Llama 3.2) generates natural-language financial summaries, entirely offline
+- **RAG (Retrieval-Augmented Generation)** — pgvector-backed semantic search over the platform's own data (snapshots, sentiment, predictions, historical performance), with symbol-scoped queries
+- **Agentic AI** — a LangGraph ReAct agent that dynamically chooses which tool to call (snapshot lookup, semantic search, or symbol listing) based on the question, instead of following a fixed pipeline
+- **REST API** — FastAPI with automatic Swagger/OpenAPI docs
 
-PostgreSQL (Bronze)
+---
 
-↓
+## Tech Stack
 
-Airflow DAG (daily)
+| Layer | Technology |
+|---|---|
+| Streaming | Apache Kafka |
+| Orchestration | Apache Airflow |
+| Distributed processing | Apache Spark |
+| Transformations | dbt |
+| Database | PostgreSQL + pgvector |
+| ML | PyTorch (LSTM, feedforward NN) |
+| LLM | Ollama (Llama 3.2), nomic-embed-text |
+| Agents | LangGraph, LangChain |
+| API | FastAPI |
+| Containerization | Docker Compose |
 
-├── Spark: Bronze → Silver → Gold
+---
 
-└── dbt: Financial metrics
+## Project Structure
 
-## Setup
+```
+finsight-ai/
+├── producer/               # Kafka producer (pulls yfinance data)
+├── consumer/                # Kafka consumer (writes to Postgres)
+├── spark_jobs/               # bronze_to_silver.py, silver_to_gold.py
+├── dbt/                      # SQL models, tests, docs
+├── ai/
+│   ├── sentiment/            # rule-based + NN sentiment
+│   ├── lstm/                  # LSTM price prediction
+│   ├── neural_networks/        # sentiment NN + price direction NN
+│   ├── llm/                    # LLM reports + RAG answer generation
+│   ├── rag/                    # RAG ingestion (pgvector embeddings)
+│   └── agent/                  # standalone LangGraph agent (test script)
+├── api/                       # FastAPI REST API (incl. RAG + agent endpoints)
+├── dags/                      # Airflow DAGs
+├── init-db/                   # Postgres init scripts
+└── docker-compose.yml
+```
+
+---
+
+## Getting Started
 
 ### Prerequisites
-- Docker Desktop
-- Git
 
-### Installation
+- Docker Desktop (with sufficient memory allocated — 6GB+ recommended)
+- On Windows: WSL2 backend enabled
+- `.env` file with your own credentials (see `.env.example` if provided, or the variables list below)
 
-1. Clone το repo:
+### First-time setup
+
 ```bash
-git clone https://github.com/christosmoutzouris-cell/finsight-ai.git
-cd finsight-ai
-```
-
-2. Δημιούργησε `.env` από το template:
-```bash
-cp .env.example .env
-```
-
-3. Εκκίνηση:
-```bash
+# Mac/Linux
+./setup-env.sh
 docker compose up -d
-```
-
-4. Περίμενε 2-3 λεπτά και άνοιξε:
-- Kafka UI: http://localhost:8080
-- Airflow: http://localhost:8081 (admin/admin123)
-- Spark: http://localhost:8082
-
-### Σημαντικό — yfinance fix
-Μετά την πρώτη εκκίνηση:
-```bash
-docker exec finsight-producer pip install --upgrade yfinance
-docker restart finsight-producer
-```
-
-### dbt setup
-```bash
-docker exec -u root finsight-dbt apt-get install -y git
-docker exec finsight-dbt pip install "protobuf==4.25.3" -q
-docker exec finsight-dbt dbt run
-```
-
-## Phases
-- ✅ Phase 1: Kafka Streaming
-- ✅ Phase 2: Airflow Orchestration  
-- ✅ Phase 3: Spark Medallion Architecture
-- ✅ Phase 4: dbt Transformations
-- ⏳ Phase 5: AI/ML (Sentiment, LSTM, LLM)
-- ⏳ Phase 6: FastAPI + Streamlit Dashboard
-
-
-
-
-------------------------------------------------------------------------------------------
-------------------------- prsonal notes -------------------------------
-
--- To clone this repo to a new machine
-git clone https://github.com/christosmoutzouris-cell/finsight-ai.git
-cd finsight-ai
-cp .env.example .env
-# Επεξεργασία .env με τα passwords σου
-docker compose up -d
-
-
-
-
---setup after docker compose up -d
-
-1. Γιατί βάλαμε τα Spark jobs στο setup script αφού υπάρχουν στο Airflow;
-Το Airflow DAG τρέχει κάθε βράδυ αυτόματα — αλλά μόνο αν υπάρχουν ήδη οι πίνακες stock_prices_silver και gold_symbol_snapshot στη βάση.
-
-Την πρώτη φορά σε νέο laptop:
-
-Η βάση είναι άδεια
-Το dbt θα αποτύχει γιατί δεν υπάρχουν ακόμα οι πίνακες Silver/Gold
-Ο Airflow DAG δεν έχει τρέξει ποτέ
-Οπότε το setup script τα τρέχει μια φορά για να δημιουργήσει τους πίνακες. Μετά αναλαμβάνει ο Airflow αυτόματα.
-
-2. Πώς τα τρέχω — διπλό κλικ ή αυτόματα;
-Το setup script το τρέχεις μια φορά χειροκίνητα μετά το docker compose up -d:
-
-Windows (PowerShell):
-
-powershell
-.\setup.ps1
-Mac/Linux (Terminal):
-
-bash
-chmod +x setup.sh
 ./setup.sh
-Μετά από αυτό όλα τρέχουν αυτόματα:
 
-Τι	Πότε	Πώς
-Kafka streaming	Συνεχώς κάθε 10s	Αυτόματα με docker compose up
-Airflow DAG	Κάθε βράδυ 22:00	Αυτόματα από scheduler
-Spark + dbt	Μέσα στο DAG	Αυτόματα μετά το Airflow
+# Windows (PowerShell)
+.\setup-env.ps1
+docker compose up -d
+.\setup.ps1
+```
 
+### Regular startup (after a restart)
 
+```bash
+docker compose up -d
+# wait ~2 minutes for all services to become healthy
+# open http://localhost:8081 to manually trigger the DAG if desired
+```
 
+### Required `.env` variables
 
+```dotenv
+POSTGRES_USER=finsight
+POSTGRES_PASSWORD=your_password_here
+POSTGRES_DB=finsight_db
+POSTGRES_PORT=5433
 
+KAFKA_BROKER=kafka:9092
+KAFKA_TOPIC=stock_prices
 
+SYMBOLS=AAPL,MSFT,GOOGL,AMZN,NVDA,TSLA
+POLL_INTERVAL_SECONDS=10
+```
 
+> ⚠️ `.env` is git-ignored — never commit real credentials.
 
+---
 
+## Service URLs
 
+| Service | URL |
+|---|---|
+| Kafka UI | http://localhost:8080 |
+| Airflow UI | http://localhost:8081 (admin/admin123) |
+| Spark UI | http://localhost:8082 |
+| dbt docs | http://localhost:8083 |
+| FastAPI Swagger | http://localhost:8088/docs |
+| Ollama | http://localhost:11434 |
 
+---
 
+## API Endpoints
 
---push changes
-cd "C:\Users\ChristosMoutzouris\OneDrive - Agile Actors\Desktop\AI Academy\finsight-ai"
-git init
-git add .
-git commit -m "Initial commit: FinSight AI Phases 1-4 + setup scripts"
-git branch -M main
-git remote add origin https://github.com/christosmoutzouris-cell/finsight-ai.git
-git push -u origin main
+```
+GET  /                       health check
+GET  /symbols                active symbols
+POST /symbols                add a new symbol
+DELETE /symbols/{symbol}     deactivate a symbol
+GET  /prices/{symbol}        latest prices + snapshot
+GET  /sentiment/{symbol}     rule-based + NN sentiment
+GET  /predictions/{symbol}   LSTM + NN predictions + accuracy
+GET  /report/{symbol}        LLM-generated report (incl. RAG answer)
+GET  /dashboard              consolidated view across all symbols
 
+POST /rag/query               RAG Q&A across all symbols
+POST /rag/query/{symbol}      RAG Q&A scoped to one symbol
+POST /agent/query             LangGraph agent — dynamic tool selection
+```
 
-git add .
-git commit -m "Add setup scripts, fix Docker socket for cross-platform support"
-git push
+Example:
+```bash
+curl -X POST http://localhost:8088/rag/query/AAPL \
+  -H "Content-Type: application/json" \
+  -d '{"question": "How is AAPL performing overall?"}'
+```
+
+Full interactive documentation: **http://localhost:8088/docs**
+
+---
+
+## Database Tables
+
+```sql
+-- Streaming (Bronze/Silver/Gold)
+stock_prices                  -- Bronze: raw Kafka ticks
+stock_prices_silver            -- Silver: cleaned + MA5/MA20
+gold_daily_metrics              -- Gold: daily OHLCV aggregation
+gold_symbol_snapshot             -- Gold: latest price + signals
+
+-- Batch
+daily_stock_summary              -- daily OHLCV from Airflow
+
+-- dbt marts
+fct_stock_performance             -- cumulative return, volatility, rank
+dim_symbol_stats                   -- aggregate stats per symbol
+
+-- AI/ML
+sentiment_scores                    -- rule-based sentiment
+sentiment_nn_scores                  -- NN sentiment
+price_predictions                     -- LSTM predictions + evaluation
+price_direction_predictions            -- NN direction predictions
+llm_reports                             -- LLM reports + RAG answer column
+
+-- RAG
+document_chunks                          -- pgvector embeddings for retrieval
+
+-- Config
+watched_symbols                           -- active symbols (source of truth)
+```
+
+---
+
+## Running on a different machine (e.g. Mac)
+
+This project runs identically on Mac, Linux, and Windows/WSL2 via Docker Compose, with a few platform notes:
+
+- **Apple Silicon (M1/M2/M3):** all images used here (`postgres`/`pgvector`, `apache/spark`, `confluentinc/cp-kafka`, `ollama/ollama`) publish multi-arch or ARM64-compatible builds. The Kafka image is pinned to `platform: linux/amd64` in `docker-compose.yml`, so it runs under Rosetta emulation on Apple Silicon — functional, but slightly slower than native. Ensure "Use Rosetta for x86/amd64 emulation" is enabled in Docker Desktop settings.
+- **Shell scripts:** `setup.sh`/`setup-env.sh` are for Mac/Linux; the `.ps1` equivalents are Windows-only. Use the right pair for your OS.
+- **Line endings:** if scripts were edited on Windows, ensure they use LF (not CRLF) line endings before running on Mac — `bad interpreter` errors are usually a line-ending issue. `git config --global core.autocrlf input` on Mac/Linux prevents this.
+- **`.env` file:** not tracked in git — copy it manually to the new machine (e.g. via a password manager or secure channel), or recreate it from the template above.
+- **Docker socket path:** Airflow's scheduler/webserver mount `/var/run/docker.sock` to run sibling containers — this path is standard on Mac's Docker Desktop too, no changes needed.
+- **Ports:** if `5433`, `8080-8083`, `8088`, `9092`, `11434`, or `29092` are already in use on the new machine, adjust the `ports:` mappings in `docker-compose.yml` or the corresponding `.env` values.
+
+---
+
+## Roadmap
+
+- [x] Kafka streaming pipeline
+- [x] Airflow orchestration
+- [x] Spark Medallion architecture
+- [x] dbt transformations + tests
+- [x] Sentiment analysis (rule-based + NN)
+- [x] LSTM price prediction
+- [x] Neural network price direction
+- [x] LLM-generated reports (Ollama/Llama 3.2)
+- [x] RAG pipeline (pgvector + semantic search)
+- [x] LangGraph tool-using agent
+- [ ] Kubernetes deployment (paused — org policy constraints on local Minikube)
+- [ ] LoRA fine-tuning
+- [ ] AWS Bedrock / LLMOps
+
+---
+
+## License
+
+Personal learning project — not licensed for production use.

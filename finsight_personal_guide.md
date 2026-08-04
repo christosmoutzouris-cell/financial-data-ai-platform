@@ -1,14 +1,14 @@
 # FinSight AI — Προσωπικός Οδηγός
 **Data Engineer: Christos Moutzouris**
-*Τελευταία ενημέρωση: Ιούλιος 2026*
+*Τελευταία ενημέρωση: Αύγουστος 2026*
 
 ---
 
 ## Τι είναι το FinSight AI
 
-Ένα **end-to-end financial data engineering platform** που φτιάχτηκε από το μηδέν ως self-directed learning project. Καλύπτει ολόκληρο το data pipeline lifecycle: από real-time streaming δεδομένων μέχρι AI-powered insights, με orchestration, transformations, neural networks και LLM reports.
+Ένα **end-to-end financial data engineering platform** που φτιάχτηκε από το μηδέν ως self-directed learning project. Καλύπτει ολόκληρο το data pipeline lifecycle: από real-time streaming δεδομένων μέχρι AI-powered insights, RAG, agents, με orchestration, transformations, neural networks και LLM reports.
 
-**Γιατί το έφτιαξα**: Να μάθω πρακτικά Kafka, Spark, Airflow, dbt, PyTorch και LLMs — τεχνολογίες που ζητούνται σε Data Engineer roles στην Ευρώπη.
+**Γιατί το έφτιαξα**: Να μάθω πρακτικά Kafka, Spark, Airflow, dbt, PyTorch, vector databases, RAG και LLM agents — τεχνολογίες που ζητούνται σε Data/AI Engineer roles στην Ευρώπη.
 
 ---
 
@@ -19,7 +19,7 @@ Yahoo Finance API
       ↓
 [Kafka Producer] → [Kafka] → [Kafka Consumer]
                                     ↓
-                             PostgreSQL (Bronze)
+                             PostgreSQL (Bronze) + pgvector
                                     ↓
                     Airflow DAG (κάθε βράδυ 21:30 UTC)
                     ├── Spark: Bronze → Silver → Gold
@@ -27,9 +27,13 @@ Yahoo Finance API
                     ├── Sentiment Analysis (rule-based)
                     ├── Neural Networks (sentiment + price direction)
                     ├── LSTM Price Prediction
-                    └── LLM Reports (Ollama/Llama 3.2)
+                    ├── RAG Ingestion (pgvector embeddings)
+                    └── LLM Reports (Ollama/Llama 3.2) + RAG answer
                                     ↓
                              FastAPI REST API (:8088)
+                             ├── CRUD endpoints
+                             ├── RAG Q&A endpoints
+                             └── LangGraph Agent endpoint
 ```
 
 ---
@@ -100,28 +104,24 @@ docker exec finsight-postgres psql -U finsight -d finsight_db \
 
 ### Τι κάνει στο FinSight
 ```
-DAG 1: daily_stock_pipeline (21:30 UTC, Δε-Πα)
-  ├── fetch_daily_data    → τραβάει daily OHLCV από Yahoo Finance
-  ├── validate_data       → ελέγχει data quality
-  ├── load_to_postgres    → γράφει στο daily_stock_summary
-  ├── generate_report     → εκτυπώνει daily report
-  └── trigger_medallion   → ξεκινάει το DAG 2
-
-DAG 2: spark_medallion_pipeline (triggered από DAG 1)
-  ├── fix_spark_permissions   → διορθώνει permissions
-  ├── cleanup_old_data        → διαγράφει παλιά δεδομένα
-  ├── update_yfinance         → αναβαθμίζει το library
-  ├── bronze_to_silver        → Spark transformation
-  ├── silver_to_gold          → Spark aggregation
-  ├── dbt_run                 → SQL models + tests
-  ├── sentiment_analysis      → rule-based sentiment
-  ├── nn_sentiment            → Neural Network sentiment
-  ├── nn_price_direction      → Neural Network direction
-  ├── llm_reports             → LLM financial reports
-  ├── lstm_prediction         → LSTM price forecast
-  ├── lstm_evaluate           → αξιολόγηση predictions
-  └── data_quality_report     → τελικό report
+DAG: spark_medallion_pipeline
+  ├── fix_spark_permissions      → διορθώνει permissions
+  ├── cleanup_old_data           → διαγράφει παλιά δεδομένα
+  ├── update_yfinance            → αναβαθμίζει το library
+  ├── bronze_to_silver           → Spark transformation
+  ├── silver_to_gold             → Spark aggregation
+  ├── dbt_run                    → SQL models + tests
+  ├── sentiment_analysis         → rule-based sentiment
+  ├── nn_sentiment               → Neural Network sentiment
+  ├── nn_price_direction         → Neural Network direction
+  ├── lstm_prediction            → LSTM price forecast
+  ├── lstm_evaluate_predictions  → αξιολόγηση predictions
+  ├── rag_ingestion              → (ΝΕΟ) γεμίζει το document_chunks
+  ├── llm_reports                → LLM reports + RAG answer column
+  └── data_quality_report        → τελικό report
 ```
+
+**Σημαντικό — σειρά εξαρτήσεων**: το `rag_ingestion` τρέχει **πριν** το `llm_reports`, ώστε τα raw δεδομένα (snapshot, sentiment, predictions, performance) να είναι ήδη embedded στο `document_chunks` όταν το `llm_reports.py` κάνει το δικό του RAG retrieval για τη στήλη `rag_answer`.
 
 ### Βασικές έννοιες
 - **DAG**: Directed Acyclic Graph — το workflow
@@ -129,12 +129,11 @@ DAG 2: spark_medallion_pipeline (triggered από DAG 1)
 - **Operator**: τύπος task (PythonOperator, BashOperator κλπ)
 - **XCom**: επικοινωνία δεδομένων μεταξύ tasks
 - **Schedule**: cron expression για αυτόματη εκτέλεση
-- **TriggerDagRunOperator**: ένα DAG ξεκινάει άλλο DAG
 
 ### Πώς να ελέγξεις
 ```
 http://localhost:8081 (admin/admin123)
-→ DAGs → daily_stock_pipeline → Graph view
+→ DAGs → spark_medallion_pipeline → Graph view
 ```
 
 ### Containers
@@ -419,8 +418,13 @@ price_direction_predictions (symbol, predicted_dir, confidence, prob_up, prob_do
    → HTTP POST στο http://finsight-ollama:11434/api/generate
    → temperature=0.3 (factual, όχι creative)
 
-4. save_reports(reports)
-   → γράφει στο llm_reports table
+4. get_rag_answer(symbol)  ← (ΝΕΟ, βλέπε Phase 7)
+   → ξεχωριστό κανάλι: κάνει RAG retrieval πάνω σε μια σταθερή ερώτηση
+     ("How is {symbol} performing overall?") και αποθηκεύει την απάντηση
+     σε ξεχωριστή στήλη, ανεξάρτητα από το build_prompt() παραπάνω
+
+5. save_reports(reports)
+   → γράφει στο llm_reports table (report + rag_answer)
 ```
 
 ### Prompt Engineering
@@ -430,9 +434,12 @@ price_direction_predictions (symbol, predicted_dir, confidence, prob_up, prob_do
 3. Explicit format: "Write exactly 3 sentences"
 4. Constraints: "Max 100 words"
 
+### Bugfix: NaN σε JSON
+Το `data_snapshot` μπορεί να περιέχει `NaN` (π.χ. `daily_return` όταν δεν υπάρχει αρκετό ιστορικό). Η Python επιτρέπει `float('nan')`, αλλά το JSON spec όχι — το Postgres `jsonb` απορρίπτει το literal `NaN` token. Λύση: `_sanitize_for_json()` recursively αντικαθιστά `NaN`/`Infinity` με `None` πριν το `json.dumps()`.
+
 ### Αποθήκευση
 ```sql
-llm_reports (symbol, report, model, data_snapshot JSONB, generated_at)
+llm_reports (symbol, report, model, data_snapshot JSONB, rag_answer TEXT, generated_at)
 ```
 
 ---
@@ -450,31 +457,36 @@ llm_reports (symbol, report, model, data_snapshot JSONB, generated_at)
 
 ### Endpoints
 ```
-GET  /                    → health check
-GET  /symbols             → λίστα active symbols
-POST /symbols             → προσθήκη νέου symbol
-DELETE /symbols/{symbol}  → απενεργοποίηση symbol
-GET  /prices/{symbol}     → τελευταίες τιμές + snapshot
-GET  /sentiment/{symbol}  → rule-based + NN sentiment
-GET  /predictions/{symbol}→ LSTM + NN + accuracy
-GET  /report/{symbol}     → LLM report
-GET  /dashboard           → όλα μαζί (για frontend)
+GET  /                       → health check
+GET  /symbols                → λίστα active symbols
+POST /symbols                → προσθήκη νέου symbol
+DELETE /symbols/{symbol}     → απενεργοποίηση symbol
+GET  /prices/{symbol}        → τελευταίες τιμές + snapshot
+GET  /sentiment/{symbol}     → rule-based + NN sentiment
+GET  /predictions/{symbol}   → LSTM + NN + accuracy
+GET  /report/{symbol}        → LLM report (incl. rag_answer)
+GET  /dashboard               → όλα μαζί (για frontend)
+
+POST /rag/query                → (ΝΕΟ) RAG Q&A σε όλα τα symbols
+POST /rag/query/{symbol}       → (ΝΕΟ) RAG Q&A περιορισμένο σε ΕΝΑ symbol
+POST /agent/query               → (ΝΕΟ) LangGraph agent, δυναμική επιλογή tool
 ```
 
 ### Πώς να ελέγξεις με Postman
 ```
 GET  http://localhost:8088/
-GET  http://localhost:8088/symbols
 GET  http://localhost:8088/dashboard
 GET  http://localhost:8088/prices/AAPL
-GET  http://localhost:8088/sentiment/AAPL
-GET  http://localhost:8088/predictions/AAPL
 GET  http://localhost:8088/report/AAPL
 
-POST http://localhost:8088/symbols
-Body: {"symbol": "META", "company": "Meta Platforms", "sector": "Technology"}
+POST http://localhost:8088/rag/query
+Body: {"question": "How is the overall market sentiment?"}
 
-DELETE http://localhost:8088/symbols/META
+POST http://localhost:8088/rag/query/AAPL
+Body: {"question": "How is AAPL performing overall?"}
+
+POST http://localhost:8088/agent/query
+Body: {"question": "Which symbols are being tracked?"}
 ```
 
 ### Swagger UI
@@ -485,9 +497,111 @@ http://localhost:8088/docs → interactive documentation
 ### Αρχιτεκτονική containers
 ```
 Postman/Browser → finsight-api:8088 (FastAPI)
-                        ↓ psycopg2
-                 finsight-postgres:5432
+                        ↓ psycopg2                    ↓ requests
+                 finsight-postgres:5432        finsight-ollama:11434
 ```
+
+---
+
+## Phase 7 — RAG (Retrieval-Augmented Generation)
+
+### Τι είναι
+Ένα LLM δεν ξέρει τα δικά μας δεδομένα (gold_symbol_snapshot, sentiment_scores, κτλ) — έχει μόνο ό,τι έμαθε στο training του. Το **RAG** λύνει αυτό με 2 βήματα: πρώτα **ανακτά** (retrieve) τα πιο σχετικά κομμάτια κειμένου από τη δική μας βάση (μέσω vector similarity search), και μετά τα βάζει μέσα στο prompt πριν ρωτήσει το LLM.
+
+### Γιατί pgvector
+- Ήδη υπάρχει Postgres (`finsight-postgres`) — απλά ενεργοποιείται ένα extension, όχι νέο container
+- Ταιριάζει με DB2/Oracle/Postgres background — vector search μέσα στον ήδη γνωστό κόσμο των relational DBs
+
+### Αρχιτεκτονική
+```
+FinSight raw data (gold_symbol_snapshot, sentiment_scores, sentiment_nn_scores,
+                    price_predictions, price_direction_predictions,
+                    fct_stock_performance, dim_symbol_stats)
+        ↓ (Airflow task: rag_ingestion — τρέχει ΠΡΙΝ το llm_reports)
+document_chunks (pgvector, HNSW index, cosine similarity)
+        ↓ (POST /rag/query ή /rag/query/{symbol})
+embed ερώτηση → cosine similarity search → top-k chunks → Llama 3.2 → answer
+```
+
+**Σημαντικό — καμία κυκλικότητα**: το `document_chunks` περιέχει **μόνο raw δεδομένα**, ΟΧΙ το `llm_reports`. Αν το LLM διάβαζε το δικό του προηγούμενο output σαν "πηγή αλήθειας", θα ήταν κυκλικό RAG. Αντίθετα, το `llm_reports.py` είναι αυτό που καταναλώνει το RAG (μέσω `get_rag_answer()`), όχι το αντίστροφο.
+
+### Βασικές έννοιες
+- **Embedding**: μετατροπή κειμένου σε vector 768 διαστάσεων (μοντέλο: `nomic-embed-text` μέσω Ollama). Κείμενα με παρόμοιο νόημα έχουν "κοντινά" vectors.
+- **HNSW index**: αλγόριθμος approximate nearest-neighbor search — γρήγορη πλοήγηση σε γράφο αντί για γραμμική σύγκριση με όλα τα rows.
+- **Cosine distance (`<=>`)**: το pgvector operator που μετράει ομοιότητα. Μικρότερη τιμή = πιο όμοιο. `1 - distance = similarity score`.
+- **Replace-not-append**: το ingestion σβήνει τα παλιά chunks του ίδιου (symbol, source) πριν γράψει νέα, ώστε να μη συσσωρεύονται stale δεδομένα.
+
+### Πίνακας
+```sql
+document_chunks (
+    id, symbol, source_table, content, metadata JSONB,
+    embedding vector(768), created_at
+)
+```
+
+### Component: `ai/rag/rag_ingestion.py`
+Τρέχει σαν Airflow task, μία φορά ανά DAG run. Για κάθε symbol × 4 raw πηγές (snapshot, sentiment, predictions, performance), φτιάχνει κείμενο, το κάνει embed, και το αποθηκεύει.
+
+### Component: `ai/rag/retrieval_test.py`
+Standalone δοκιμαστικό script για similarity search χωρίς LLM generation — χρήσιμο για να επιβεβαιώσεις ότι το retrieval δουλεύει σωστά πριν το συνδέσεις με οτιδήποτε άλλο.
+
+### Endpoints (FastAPI)
+```
+POST /rag/query          → σε όλα τα symbols
+POST /rag/query/{symbol} → φιλτραρισμένο σε ΕΝΑ symbol (WHERE symbol = %s στο SQL)
+```
+
+### Πώς να ελέγξεις
+```bash
+docker exec finsight-postgres psql -U finsight -d finsight_db \
+  -c "SELECT symbol, source_table, created_at FROM document_chunks ORDER BY created_at DESC LIMIT 10;"
+```
+
+---
+
+## Phase 8 — LangGraph Agent
+
+### Τι είναι
+Μέχρι το Phase 7, το `/rag/query` είναι μια **σταθερή αλυσίδα**: πάντα embed → πάντα retrieve → πάντα generate, ό,τι κι αν ρωτήσεις. Ένας **agent** είναι διαφορετικός: έχει στη διάθεσή του πολλά "εργαλεία" (tools) και **αποφασίζει μόνος του** ποιο/ποια να καλέσει, με τη σειρά που χρειάζεται, μέχρι να έχει αρκετά στοιχεία για να απαντήσει.
+
+### Γιατί LangGraph
+Μοντελοποιεί τον agent σαν **γράφημα καταστάσεων** (state graph) με **βρόχο** (cycle) — το LLM μπορεί να ξαναπεράσει από το ίδιο σημείο πολλές φορές, καλώντας διαφορετικά tools, μέχρι να αποφασίσει ότι έχει αρκετά στοιχεία. Αυτό το κάνει διαφορετικό από ένα απλό chain.
+
+```
+[ερώτηση] → [LLM: ποιο tool χρειάζομαι;]
+                 ↓ (αν διάλεξε tool)
+            [εκτέλεση tool] → πίσω στο LLM με το αποτέλεσμα
+                 ↓ (αν αρκεί)
+            [τελική απάντηση]
+```
+
+### Τα 3 tools
+1. **`list_symbols()`** — λίστα ενεργών symbols (χρήσιμο σε γενικές ερωτήσεις)
+2. **`get_snapshot(symbol)`** — τιμή, MA5/MA20, sentiment, predictions για ΕΝΑ symbol (γρήγορο SQL, χωρίς LLM)
+3. **`rag_search(question, symbol=None)`** — το retrieval του Phase 7, προαιρετικά φιλτραρισμένο σε symbol
+
+Κάθε tool ορίζεται με `@tool` decorator (LangChain), και το **docstring** της function είναι αυτό που διαβάζει το LLM για να αποφασίσει πότε να το χρησιμοποιήσει — γι' αυτό πρέπει να είναι σαφές, στα Αγγλικά.
+
+### Πώς αποφασίζει (παράδειγμα από πραγματικό test)
+```
+"What is AAPL's current price and sentiment?" → get_snapshot("AAPL")
+"How has NVDA performed historically?"          → rag_search("...", symbol="NVDA")
+"Which symbols are being tracked?"               → list_symbols()
+```
+Το LLM διάλεξε σωστά και τα 3 tools, βασιζόμενο μόνο στα docstrings, χωρίς να του πούμε ρητά ποιο να χρησιμοποιήσει.
+
+### Δύο components
+- **`ai/agent/agent.py`** — standalone script για πρώτο testing (`docker run ... python agent.py "ερώτηση"`)
+- **`api/agent_core.py`** — ίδια λογική ενσωματωμένη στο FastAPI. Ο agent χτίζεται **μία φορά** στην εκκίνηση του API (`_agent = build_agent()`), όχι σε κάθε request.
+
+### Endpoint
+```
+POST /agent/query
+Body: {"question": "..."}
+```
+
+### Γνωστό ρίσκο: parametric knowledge leakage
+Σε ένα test, ο agent πρόσθεσε ονόματα εταιρειών ("Apple Inc.") που δεν υπήρχαν πουθενά στο tool output — τα "θυμήθηκε" από τη δική του pretraining γνώση, όχι από τα FinSight δεδομένα. Καλό παράδειγμα βασικού ρίσκου agents: μπλέκουν tool-data με δική τους "μνήμη" χωρίς ρητή διάκριση.
 
 ---
 
@@ -514,7 +628,10 @@ sentiment_scores          ← rule-based sentiment
 sentiment_nn_scores       ← Neural Network sentiment
 price_predictions         ← LSTM predictions + evaluation
 price_direction_predictions ← NN direction predictions
-llm_reports               ← LLM-generated reports
+llm_reports               ← LLM-generated reports + rag_answer column
+
+-- RAG
+document_chunks           ← pgvector embeddings (raw data only, no llm_reports)
 
 -- Config
 watched_symbols           ← active symbols (source of truth)
@@ -529,7 +646,7 @@ watched_symbols           ← active symbols (source of truth)
 | finsight-zookeeper | - | Συντονίζει Kafka |
 | finsight-kafka | 9092 | Message broker |
 | finsight-kafka-ui | 8080 | Kafka web UI |
-| finsight-postgres | 5432 | Κύρια βάση δεδομένων |
+| finsight-postgres | 5433→5432 | Κύρια βάση δεδομένων + pgvector |
 | finsight-producer | - | Στέλνει τιμές στο Kafka |
 | finsight-consumer | - | Γράφει Kafka→PostgreSQL |
 | finsight-airflow-db | - | Airflow metadata DB |
@@ -543,8 +660,10 @@ watched_symbols           ← active symbols (source of truth)
 | finsight-sentiment | - | Sentiment analysis |
 | finsight-lstm | - | LSTM predictions |
 | finsight-neural-networks | - | NN sentiment + direction |
-| finsight-llm | - | LLM reports |
-| finsight-api | 8088 | FastAPI REST API |
+| finsight-llm | - | LLM reports + RAG answer |
+| finsight-api | 8088 | FastAPI REST API (incl. RAG + agent) |
+
+**Σημείωση**: `finsight-ai-rag` και `finsight-ai-agent` (standalone script) **δεν** είναι μόνιμα running services στο `docker-compose.yml` — τρέχουν σαν one-off `docker run --rm` (το `rag_ingestion` μέσα από Airflow task, το `agent.py` χειροκίνητα για testing), ίδιο pattern με τα `finsight-sentiment`/`finsight-lstm`/`finsight-llm`.
 
 ---
 
@@ -590,6 +709,12 @@ docker exec finsight-spark-master /opt/spark/bin/spark-submit \
 docker exec finsight-dbt dbt run
 docker exec finsight-dbt dbt test
 
+# RAG ingestion (manual test)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-rag python rag_ingestion.py
+
+# LangGraph agent (manual test)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-agent python agent.py "How is AAPL performing?"
+
 # Data quality check
 docker exec finsight-postgres psql -U finsight -d finsight_db \
   -c "SELECT count(*) FROM stock_prices;"
@@ -605,9 +730,10 @@ docker exec finsight-postgres psql -U finsight -d finsight_db \
 | **Apache Spark** | Distributed processing, Medallion Architecture |
 | **Apache Airflow** | Orchestration, scheduling, monitoring |
 | **dbt** | SQL transformations με version control + tests |
-| **PostgreSQL** | Αξιόπιστη relational DB για όλα τα layers |
+| **PostgreSQL + pgvector** | Αξιόπιστη relational DB + vector search χωρίς νέο DB engine |
 | **PyTorch** | Neural networks (LSTM, sentiment NN) |
-| **Ollama/Llama 3.2** | Local LLM, privacy, free |
+| **Ollama/Llama 3.2** | Local LLM, privacy, free — generation + embeddings (nomic-embed-text) |
+| **LangGraph / LangChain** | Tool-using agent με δυναμική επιλογή ενεργειών |
 | **FastAPI** | Modern REST API, auto-docs, type-safe |
 | **Docker Compose** | Container orchestration σε single machine |
 | **yfinance** | Yahoo Finance API (unofficial, free) |
@@ -647,6 +773,20 @@ ODS: Operational Data Store → σχεδόν raw, για operations
 DWH: Data Warehouse → καθαρό, για analytics/reporting
 ```
 
+### RAG vs Fine-tuning
+```
+RAG: το LLM παραμένει αναλλοίωτο, τα δεδομένα ενημερώνονται στο retrieval layer
+     → φθηνό, άμεσο, εύκολο να ενημερωθεί (νέο ingestion run)
+Fine-tuning: αλλάζεις τα weights του ίδιου του μοντέλου
+     → ακριβό, αργό, αλλά το μοντέλο "μαθαίνει" πιο βαθιά patterns
+```
+
+### Chain vs Agent
+```
+Chain (π.χ. /rag/query): σταθερή, προκαθορισμένη σειρά βημάτων
+Agent (π.χ. /agent/query): το LLM αποφασίζει δυναμικά ποιο tool/βήμα επόμενο
+```
+
 ---
 
-*Ο οδηγός θα ενημερωθεί μετά την προσθήκη Kubernetes.*
+*Επόμενα βήματα (roadmap): Kubernetes deployment (paused λόγω org-policy constraints σε Minikube), LoRA fine-tuning, AWS Bedrock/LLMOps.*

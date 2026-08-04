@@ -1,0 +1,4 @@
+langgraph==0.2.60
+langchain-ollama==0.2.2
+psycopg2-binary==2.9.9
+requests==2.32.3

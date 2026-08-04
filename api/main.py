@@ -27,6 +27,11 @@ from typing import Optional
 import psycopg2
 import psycopg2.extras
 from datetime import datetime
+import requests
+from agent_core import build_agent, ask as agent_ask
+
+# Χτίζεται ΜΙΑ ΦΟΡΑ στην εκκίνηση του API, όχι σε κάθε request
+_agent = build_agent()
 
 # ── App initialization ─────────────────────────────────────────────────────
 # FastAPI δημιουργεί αυτόματα:
@@ -47,6 +52,11 @@ PG_CONN = {
     "password": "finsight123",
     "dbname":   "finsight_db",
 }
+
+# ── Ollama config (για RAG: embeddings + generation) ───────────────────────
+OLLAMA_HOST  = "http://finsight-ollama:11434"
+EMBED_MODEL  = "nomic-embed-text"
+GEN_MODEL    = "llama3.2"
 
 def get_db():
     """
@@ -77,7 +87,16 @@ class SymbolResponse(BaseModel):
     sector:    Optional[str]
     is_active: bool
 
+class RAGQuery(BaseModel):
+    """Schema για ερώτηση στο RAG endpoint."""
+    question: str
+    top_k: Optional[int] = 5
 
+
+class AgentQuery(BaseModel):
+    """Schema για ερώτηση στον LangGraph agent."""
+    question: str
+    
 # ══════════════════════════════════════════════════════════════════════════
 # ENDPOINTS
 # ══════════════════════════════════════════════════════════════════════════
@@ -319,6 +338,153 @@ def get_report(symbol: str):
         return dict(report)
     finally:
         cursor.close(); conn.close()
+
+
+@app.post("/rag/query")
+def rag_query(body: RAGQuery):
+    """
+    RAG endpoint: παίρνει μια ερώτηση σε φυσική γλώσσα, ανακτά τα πιο σχετικά
+    κομμάτια δεδομένων από το document_chunks (pgvector similarity search),
+    και τα δίνει στο Llama 3.2 για να φτιάξει μια απάντηση βασισμένη σε αυτά.
+
+    Body example:
+    {"question": "How is AAPL performing?", "top_k": 5}
+    """
+    # ── Βήμα 1: embed την ερώτηση ──
+    try:
+        embed_resp = requests.post(
+            f"{OLLAMA_HOST}/api/embeddings",
+            json={"model": EMBED_MODEL, "prompt": body.question},
+            timeout=30,
+        )
+        embed_resp.raise_for_status()
+        query_embedding = embed_resp.json()["embedding"]
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Embedding service error: {e}")
+
+    # ── Βήμα 2: similarity search στο pgvector ──
+    conn, cursor = get_db()
+    try:
+        cursor.execute("""
+            SELECT symbol, source_table, content,
+                   1 - (embedding <=> %s::vector) AS similarity
+            FROM document_chunks
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """, (query_embedding, query_embedding, body.top_k))
+        chunks = [dict(r) for r in cursor.fetchall()]
+    finally:
+        cursor.close(); conn.close()
+
+    if not chunks:
+        raise HTTPException(status_code=404, detail="No document chunks found — has ingestion run yet?")
+
+    # ── Βήμα 3: φτιάξε το prompt με το context ──
+    context = "\n".join(f"- {c['content']}" for c in chunks)
+    prompt = (
+        "You are a concise financial analyst. Answer the question using ONLY "
+        "the context below. If the context doesn't contain enough information, "
+        "say so explicitly. Keep the answer to 3-4 sentences.\n\n"
+        f"Context:\n{context}\n\n"
+        f"Question: {body.question}\n\n"
+        "Answer:"
+    )
+
+    # ── Βήμα 4: κάλεσε το Llama 3.2 για generation ──
+    try:
+        gen_resp = requests.post(
+            f"{OLLAMA_HOST}/api/generate",
+            json={"model": GEN_MODEL, "prompt": prompt, "stream": False, "options": {"temperature": 0.3}},
+            timeout=180,
+        )
+        gen_resp.raise_for_status()
+        answer = gen_resp.json()["response"].strip()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"LLM generation error: {e}")
+
+    return {
+        "question": body.question,
+        "answer":   answer,
+        "sources":  chunks,
+    }
+
+@app.post("/rag/query/{symbol}")
+def rag_query_symbol(symbol: str, body: RAGQuery):
+    """
+    Ίδιο με το /rag/query, αλλά περιορισμένο σε ΕΝΑ symbol —
+    αποφεύγει cross-symbol contamination όταν ξέρεις ήδη ποιο symbol ρωτάς.
+    """
+    symbol = symbol.upper()
+
+    try:
+        embed_resp = requests.post(
+            f"{OLLAMA_HOST}/api/embeddings",
+            json={"model": EMBED_MODEL, "prompt": body.question},
+            timeout=30,
+        )
+        embed_resp.raise_for_status()
+        query_embedding = embed_resp.json()["embedding"]
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Embedding service error: {e}")
+
+    conn, cursor = get_db()
+    try:
+        cursor.execute("""
+            SELECT symbol, source_table, content,
+                   1 - (embedding <=> %s::vector) AS similarity
+            FROM document_chunks
+            WHERE symbol = %s
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """, (query_embedding, symbol, query_embedding, body.top_k))
+        chunks = [dict(r) for r in cursor.fetchall()]
+    finally:
+        cursor.close(); conn.close()
+
+    if not chunks:
+        raise HTTPException(status_code=404, detail=f"No document chunks found for {symbol}")
+
+    context = "\n".join(f"- {c['content']}" for c in chunks)
+    prompt = (
+        "You are a concise financial analyst. Answer the question using ONLY "
+        "the context below. If the context doesn't contain enough information, "
+        "say so explicitly. Keep the answer to 3-4 sentences.\n\n"
+        f"Context:\n{context}\n\n"
+        f"Question: {body.question}\n\n"
+        "Answer:"
+    )
+
+    try:
+        gen_resp = requests.post(
+            f"{OLLAMA_HOST}/api/generate",
+            json={"model": GEN_MODEL, "prompt": prompt, "stream": False, "options": {"temperature": 0.3}},
+            timeout=180,
+        )
+        gen_resp.raise_for_status()
+        answer = gen_resp.json()["response"].strip()
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"LLM generation error: {e}")
+
+    return {
+        "symbol":   symbol,
+        "question": body.question,
+        "answer":   answer,
+        "sources":  chunks,
+    }
+    
+
+@app.post("/agent/query")
+def agent_query(body: AgentQuery):
+    """
+    Στέλνει την ερώτηση σε έναν LangGraph agent που έχει πρόσβαση σε 3 tools
+    (list_symbols, get_snapshot, rag_search) και αποφασίζει μόνος του ποιο/ποια
+    να καλέσει πριν απαντήσει.
+    """
+    try:
+        answer = agent_ask(_agent, body.question)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Agent error: {e}")
+    return {"question": body.question, "answer": answer}
 
 
 @app.get("/dashboard")

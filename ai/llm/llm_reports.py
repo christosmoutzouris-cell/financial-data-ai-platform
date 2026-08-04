@@ -7,6 +7,10 @@ LLM Financial Reports με Ollama
 2. Φτιάχνει structured prompt για κάθε symbol
 3. Στέλνει στο Ollama (Llama 3.2) που τρέχει τοπικά
 4. Αποθηκεύει το natural language report στη βάση
+5. (ΝΕΟ) Κάνει επιπλέον RAG retrieval πάνω σε μια σταθερή ερώτηση
+   ("How is {symbol} performing overall?") πάνω στα document_chunks
+   (γεμισμένα από το rag_ingestion.py) και αποθηκεύει την απάντηση
+   στη νέα στήλη rag_answer.
 
 Γιατί Ollama και όχι OpenAI/Claude;
 - Τοπικό = δωρεάν, χωρίς API key, χωρίς internet
@@ -17,6 +21,7 @@ LLM Financial Reports με Ollama
 
 import logging
 import json
+import math
 import requests
 import psycopg2
 from datetime import datetime, timezone
@@ -34,10 +39,13 @@ log = logging.getLogger(__name__)
 OLLAMA_URL = "http://finsight-ollama:11434/api/generate"
 MODEL      = "llama3.2"
 
+# (ΝΕΟ) Για το RAG answer — embeddings API + ίδιο generation model
+OLLAMA_EMBED_URL = "http://finsight-ollama:11434/api/embeddings"
+EMBED_MODEL      = "nomic-embed-text"
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # DATA COLLECTION
-# Μαζεύει όλα τα δεδομένα για ένα symbol από τη βάση
 # ══════════════════════════════════════════════════════════════════════════
 
 def get_symbol_data(symbol: str) -> dict:
@@ -45,7 +53,6 @@ def get_symbol_data(symbol: str) -> dict:
     cursor = conn.cursor()
     data   = {"symbol": symbol}
 
-    # 1. Gold snapshot
     try:
         cursor.execute("""
             SELECT price, ma5, ma20, ma5_signal, pct_change, volume
@@ -62,7 +69,6 @@ def get_symbol_data(symbol: str) -> dict:
     except Exception as e:
         log.warning(f"{symbol}: gold_symbol_snapshot not available — {e}")
 
-    # 2. Daily summary
     try:
         cursor.execute("""
             SELECT date, open, high, low, close, daily_return
@@ -77,7 +83,6 @@ def get_symbol_data(symbol: str) -> dict:
     except Exception as e:
         log.warning(f"{symbol}: daily_stock_summary not available — {e}")
 
-    # 3. Sentiment
     try:
         cursor.execute("""
             SELECT headline, sentiment, confidence
@@ -92,7 +97,6 @@ def get_symbol_data(symbol: str) -> dict:
         log.warning(f"{symbol}: sentiment_scores not available — {e}")
         data["sentiment_headlines"] = []
 
-    # 4. NN sentiment
     try:
         cursor.execute("""
             SELECT AVG(score_positive), AVG(score_negative),
@@ -111,7 +115,6 @@ def get_symbol_data(symbol: str) -> dict:
     except Exception as e:
         log.warning(f"{symbol}: sentiment_nn_scores not available — {e}")
 
-    # 5. LSTM prediction
     try:
         cursor.execute("""
             SELECT current_price, predicted_price, predicted_change, predicted_direction
@@ -129,7 +132,6 @@ def get_symbol_data(symbol: str) -> dict:
     except Exception as e:
         log.warning(f"{symbol}: price_predictions not available — {e}")
 
-    # 6. NN direction
     try:
         cursor.execute("""
             SELECT predicted_dir, confidence, prob_up, prob_down
@@ -154,23 +156,11 @@ def get_symbol_data(symbol: str) -> dict:
 
 # ══════════════════════════════════════════════════════════════════════════
 # PROMPT BUILDING
-# Φτιάχνει structured prompt που δίνει στο LLM
-# Το prompt engineering είναι κρίσιμο — καλό prompt = καλό output
 # ══════════════════════════════════════════════════════════════════════════
 
 def build_prompt(data: dict) -> str:
-    """
-    Φτιάχνει structured prompt για το LLM.
-
-    Καλές πρακτικές prompt engineering:
-    1. Δώσε ρόλο στο LLM ("You are a financial analyst")
-    2. Δώσε συγκεκριμένα δεδομένα (όχι vague)
-    3. Πες ακριβώς τι format θέλεις στο output
-    4. Βάλε constraints (max length, language)
-    """
     symbol = data["symbol"]
 
-    # Sentiment summary
     sentiment_text = ""
     if data.get("sentiment_headlines"):
         for h in data["sentiment_headlines"]:
@@ -226,16 +216,9 @@ Be concise, factual, and professional. Max 100 words total."""
 
 # ══════════════════════════════════════════════════════════════════════════
 # LLM CALL
-# Στέλνει το prompt στο Ollama και παίρνει την απάντηση
 # ══════════════════════════════════════════════════════════════════════════
 
 def call_ollama(prompt: str) -> str:
-    """
-    Καλεί το Ollama REST API.
-
-    stream=False: περιμένει να τελειώσει το generation
-    αντί να στέλνει tokens ένα-ένα (streaming)
-    """
     try:
         response = requests.post(
             OLLAMA_URL,
@@ -243,14 +226,13 @@ def call_ollama(prompt: str) -> str:
                 "model":  MODEL,
                 "prompt": prompt,
                 "stream": False,
-                # Options για πιο consistent output
                 "options": {
-                    "temperature": 0.3,  # χαμηλό = πιο factual, λιγότερο creative
+                    "temperature": 0.3,
                     "top_p":       0.9,
                     "max_tokens":  200,
                 }
             },
-            timeout=120   # 2 λεπτά timeout
+            timeout=120
         )
         response.raise_for_status()
         return response.json()["response"].strip()
@@ -260,11 +242,91 @@ def call_ollama(prompt: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# RAG ANSWER (ΝΕΟ)
+# Κάνει retrieval πάνω στα raw δεδομένα (document_chunks, γεμισμένα από το
+# rag_ingestion.py) και ρωτάει το LLM μια σταθερή ερώτηση — ανεξάρτητο κανάλι
+# από το build_prompt/get_symbol_data παραπάνω.
+# ══════════════════════════════════════════════════════════════════════════
+
+def get_embedding(text: str) -> list[float]:
+    resp = requests.post(
+        OLLAMA_EMBED_URL,
+        json={"model": EMBED_MODEL, "prompt": text},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp.json()["embedding"]
+
+
+def get_rag_answer(symbol: str, top_k: int = 5):
+    """
+    Ρωτάει μια σταθερή ερώτηση πάνω στα document_chunks (pgvector similarity
+    search) και επιστρέφει την απάντηση του LLM. Επιστρέφει None αν δεν
+    υπάρχουν ακόμα chunks γι' αυτό το symbol.
+    """
+    question = f"How is {symbol} performing overall?"
+
+    try:
+        embedding = get_embedding(question)
+    except Exception as e:
+        log.warning(f"{symbol}: RAG embedding failed — {e}")
+        return None
+
+    conn   = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT content
+            FROM document_chunks
+            WHERE symbol = %s
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """, (symbol, embedding, top_k))
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+    if not rows:
+        log.warning(f"{symbol}: no document_chunks found — skipping RAG answer")
+        return None
+
+    context = "\n".join(f"- {r[0]}" for r in rows)
+    prompt = (
+        "You are a concise financial analyst. Answer the question using ONLY "
+        "the context below. Keep the answer to 3-4 sentences.\n\n"
+        f"Context:\n{context}\n\n"
+        f"Question: {question}\n\nAnswer:"
+    )
+    return call_ollama(prompt)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# JSON SANITIZATION (ΝΕΟ — bugfix)
+# Το data_snapshot μπορεί να περιέχει NaN (π.χ. daily_return όταν δεν υπάρχει
+# αρκετό ιστορικό). Η Python επιτρέπει float('nan'), αλλά το JSON spec ΔΕΝ το
+# επιτρέπει επίσημα — το json.dumps() το γράφει ως literal "NaN" token, που
+# το Postgres jsonb ΑΠΟΡΡΙΠΤΕΙ ως άκυρο JSON. Λύση: recursively αντικαθιστούμε
+# NaN/Infinity με None πριν το json.dumps.
+# ══════════════════════════════════════════════════════════════════════════
+
+def _sanitize_for_json(obj):
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # STORAGE
 # ══════════════════════════════════════════════════════════════════════════
 
 def save_reports(reports: list[dict]):
-    """Αποθηκεύει τα LLM reports στη PostgreSQL."""
     conn   = get_connection()
     cursor = conn.cursor()
 
@@ -278,16 +340,21 @@ def save_reports(reports: list[dict]):
             generated_at TIMESTAMPTZ   DEFAULT NOW()
         );
     """)
+    cursor.execute("""
+        ALTER TABLE llm_reports ADD COLUMN IF NOT EXISTS rag_answer TEXT;
+    """)
 
     for r in reports:
+        clean_data = _sanitize_for_json(r["data"])
         cursor.execute("""
-            INSERT INTO llm_reports (symbol, report, model, data_snapshot)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO llm_reports (symbol, report, model, data_snapshot, rag_answer)
+            VALUES (%s, %s, %s, %s, %s)
         """, (
             r["symbol"],
             r["report"],
             MODEL,
-            json.dumps(r["data"])
+            json.dumps(clean_data),
+            r.get("rag_answer"),
         ))
 
     conn.commit()
@@ -312,25 +379,27 @@ def main():
         log.info(f"\n{'─'*40}")
         log.info(f"Generating report for {symbol}...")
 
-        # 1. Συλλογή δεδομένων
         data   = get_symbol_data(symbol)
         prompt = build_prompt(data)
 
-        # 2. LLM call
         log.info(f"Calling Ollama ({MODEL})...")
         report = call_ollama(prompt)
 
-        # 3. Log και αποθήκευση
+        rag_answer = get_rag_answer(symbol)
+        if rag_answer:
+            log.info(f"\n🔎 {symbol} RAG ANSWER:")
+            log.info(f"{rag_answer}")
+
         log.info(f"\n📊 {symbol} REPORT:")
         log.info(f"{report}")
 
         reports.append({
-            "symbol": symbol,
-            "report": report,
-            "data":   data,
+            "symbol":     symbol,
+            "report":     report,
+            "data":       data,
+            "rag_answer": rag_answer,
         })
 
-    # 4. Save all reports
     save_reports(reports)
 
     log.info("\n" + "=" * 60)
