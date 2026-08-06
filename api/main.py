@@ -263,6 +263,36 @@ def get_sentiment(symbol: str):
         cursor.close(); conn.close()
 
 
+@app.get("/llm-sentiment/{symbol}")
+def get_llm_sentiment(symbol: str, limit: int = 10):
+    """
+    Επιστρέφει τις πιο πρόσφατες LLM-based sentiment αναλύσεις για ένα
+    symbol, με few-shot RAG guidance και buy/sell/hold recommendation.
+    Διαφορετικό κανάλι από το /sentiment/{symbol} (rule-based + NN).
+    """
+    conn, cursor = get_db()
+    try:
+        cursor.execute("""
+            SELECT symbol, headline, sentiment, confidence,
+                   recommendation, reasoning,matched_examples, model, analyzed_at
+            FROM llm_sentiment_analysis
+            WHERE symbol = %s
+            ORDER BY analyzed_at DESC
+            LIMIT %s
+        """, (symbol.upper(), limit))
+        results = [dict(r) for r in cursor.fetchall()]
+
+        if not results:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No LLM sentiment analysis found for {symbol}"
+            )
+
+        return {"symbol": symbol.upper(), "analyses": results}
+    finally:
+        cursor.close(); conn.close()
+        
+
 @app.get("/predictions/{symbol}")
 def get_predictions(symbol: str):
     """

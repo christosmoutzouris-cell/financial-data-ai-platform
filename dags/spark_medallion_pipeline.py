@@ -156,6 +156,32 @@ with DAG(
     ),
 )
     
+    llm_sentiment_analysis = BashOperator(
+    task_id="llm_sentiment_analysis",
+    bash_command=(
+        "docker run --rm "
+        "--network finsight-ai_default "
+        "-e POSTGRES_PASSWORD=$POSTGRES_PASSWORD "
+        "-e POSTGRES_USER=$POSTGRES_USER "
+        "-e POSTGRES_DB=$POSTGRES_DB "
+        "finsight-ai-llm-sentiment "
+        "python llm_sentiment.py"
+    ),
+)
+    
+    lora_sentiment_analysis = BashOperator(
+    task_id="lora_sentiment_analysis",
+    bash_command=(
+        "docker run --rm "
+        "--network finsight-ai_default "
+        "-e POSTGRES_PASSWORD=$POSTGRES_PASSWORD "
+        "-e POSTGRES_USER=$POSTGRES_USER "
+        "-e POSTGRES_DB=$POSTGRES_DB "
+        "finsight-ai-lora "
+        "python lora_sentiment.py"
+    ),
+)
+     
     data_quality_report = BashOperator(
     task_id="data_quality_report",
     bash_command="""
@@ -201,7 +227,7 @@ with DAG(
 )
 
 
-fix_spark_permissions >> cleanup_old_data >> update_yfinance >> bronze_to_silver >> silver_to_gold >> dbt_run >> sentiment_analysis >> nn_sentiment >> nn_price_direction >> lstm_prediction >> lstm_evaluate >> rag_ingestion >> llm_reports >> data_quality_report
+fix_spark_permissions >> cleanup_old_data >> update_yfinance >> bronze_to_silver >> silver_to_gold >> dbt_run >> sentiment_analysis >>  llm_sentiment_analysis >> lora_sentiment_analysis >> nn_sentiment >> nn_price_direction >> lstm_prediction >> lstm_evaluate >> rag_ingestion >> llm_reports >> data_quality_report
 
     
     

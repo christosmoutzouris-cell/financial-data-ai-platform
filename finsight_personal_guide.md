@@ -605,7 +605,90 @@ Body: {"question": "..."}
 
 ---
 
-## Βάση Δεδομένων — Πίνακες
+## Phase 9 — LoRA Fine-tuning
+
+### Τι είναι το fine-tuning (πριν το LoRA)
+
+Ένα LLM είναι, στην ουσία, δισεκατομμύρια αριθμοί ("weights"), οργανωμένοι σε layers. **Fine-tuning** σημαίνει: παίρνεις ένα ήδη εκπαιδευμένο μοντέλο και συνεχίζεις να το εκπαιδεύεις πάνω σε δικά σου δεδομένα, ώστε να μάθει νέα συμπεριφορά. **Πλήρες fine-tuning** αλλάζει *όλους* τους αριθμούς — για ένα μοντέλο δισεκατομμυρίων παραμέτρων, αυτό σημαίνει τεράστια μνήμη/υπολογιστική ισχύ (GPU), απαγορευτικό σε laptop χωρίς GPU.
+
+### Τι είναι το LoRA (Low-Rank Adaptation)
+
+Η ιδέα: αντί να αλλάξεις τους αρχικούς αριθμούς,
+1. **Παγώνεις** εντελώς το αρχικό μοντέλο
+2. Προσθέτεις μικρούς, νέους πίνακες ("adapters") δίπλα σε συγκεκριμένα layers (attention projections: `q_proj`, `v_proj`)
+3. **Μόνο** αυτοί οι νέοι πίνακες εκπαιδεύονται — τυπικά 0.1%-1% του συνολικού μοντέλου
+
+```
+Χωρίς LoRA:  [3 δισ. αριθμοί] → όλοι αλλάζουν
+Με LoRA:     [3 δισ. παγωμένοι αριθμοί] + [μερικά εκατ. νέοι, μικροί αριθμοί] ← μόνο αυτοί εκπαιδεύονται
+```
+
+### Γιατί μικρό μοντέλο (Qwen2.5-0.5B) αντί για Llama 3.2 (3B)
+
+Το LoRA μειώνει *πόσοι αριθμοί εκπαιδεύονται*, όχι *πόσοι αριθμοί συμμετέχουν στο forward pass*. Σε CPU, ένα 3B μοντέλο είναι πολύ αργό ακόμα και με LoRA. Χρησιμοποιήσαμε **Qwen2.5-0.5B-Instruct** (Apache 2.0, ~0.5 δισ. παράμετροι) — ίδια ακριβώς λογική, αλλά training σε ~10-18 λεπτά αντί για ώρες.
+
+### Πώς δουλεύει το training — βήμα-βήμα (νευρωνικό δίκτυο, Transformer)
+
+1. **Forward pass**: δίνουμε ένα training example (`"Classify this financial headline: ..."` → `{"sentiment": "POSITIVE", ...}`). Το μοντέλο προβλέπει, token-by-token, το επόμενο token. Πριν το training, οι προβλέψεις είναι τυχαίες.
+2. **Loss**: συγκρίνουμε την πρόβλεψη με το πραγματικό σωστό token (labels) — ίδια λογική με το `CrossEntropyLoss` του NN sentiment classifier.
+3. **Backward pass (backpropagation)**: υπολογίζονται τα **gradients** — "αν άλλαζα λίγο κάθε αριθμό, θα μειωνόταν το loss;" (chain rule, ίδια μαθηματική διαδικασία με το LSTM training).
+4. **Ενημέρωση weights**: ο optimizer (AdamW) ενημερώνει τους αριθμούς προς τη σωστή κατεύθυνση, βάσει `learning_rate` (`2e-4`).
+
+**Η διαφορά με κανονικό NN training**: στο LSTM σου, το Βήμα 4 ενημερώνει *όλους* τους αριθμούς. Με LoRA, τα Βήματα 3-4 υπολογίζονται *μόνο* για τους μικρούς adapter-πίνακες (0.1093% στο δικό μας run) — όλοι οι υπόλοιποι αριθμοί του Qwen2.5 συμμετέχουν στο forward pass αλλά ποτέ δεν ενημερώνονται.
+
+**Epochs/steps**: 55 training examples ÷ (batch_size=2 × gradient_accumulation=4) ≈ 7 steps/epoch × 3 epochs = 21 total steps. Ένα epoch = το μοντέλο είδε όλα τα training examples μία φορά.
+
+### Training data: από πού προήλθαν τα 55 παραδείγματα
+
+```
+40 από sentiment_examples (τα curated παραδείγματα του Phase 5a/RAG few-shot)
+15 από llm_sentiment_analysis (ΠΡΑΓΜΑΤΙΚΑ headlines — AAPL/AMZN/GOOGL/MSFT/NVDA
+   — που είχε ήδη αναλύσει σωστά το llm_sentiment.py, με τη βοήθεια του
+   few-shot RAG). Η ιδέα: "αποστάζουμε" τη γνώση που παλιότερα χρειαζόταν
+   retrieval + few-shot context, ώστε να ζει πλέον μέσα στα weights.
+```
+
+### Αρχεία: `ai/lora/`
+```
+export_training_data.py   → μαζεύει τα 55 παραδείγματα από τη βάση σε JSONL
+train_lora.py              → LoRA training (LoraConfig r=8, alpha=16, q_proj/v_proj)
+compare_before_after.py    → σύγκριση με το ΙΔΙΟ (ρητό, JSON-schema) prompt του training
+compare_vague_prompt.py    → σύγκριση με ΑΣΑΦΕΣ prompt (diagnostic only, όχι production)
+lora_sentiment.py           → batch inference (Airflow task), χωρίς Ollama/RAG
+```
+
+### Bugfix που χρειάστηκε: padding/labels mismatch
+
+Το πρώτο training attempt έσκασε: `ValueError: expected sequence of length 84 at dim 1 (got 82)`. Αιτία: το custom `labels` field είχε μεταβλητό μήκος ανά παράδειγμα (διαφορετικό μήκος prompt ανά headline) χωρίς σταθερό padding — ο collator δεν μπορούσε να τα "στοιβάξει" σε batch. Λύση: `padding="max_length"` σε κάθε tokenization, και μασκάρισμα (label=-100) τόσο του prompt όσο και των padding tokens, ώστε το loss να υπολογίζεται μόνο πάνω στο πραγματικό completion.
+
+### Πρώτο πείραμα: `compare_before_after.py` (ρητό JSON-schema prompt)
+
+Και τα δύο μοντέλα (πριν/μετά) απάντησαν **σωστά** σε όλα τα 5 test headlines, σε έγκυρο JSON. Η μόνη διαφορά: `"Hold"` → `"HOLD"` (μικρή στιλιστική συνέπεια). **Ερμηνεία**: το Qwen2.5-0.5B-*Instruct* είναι ήδη αρκετά ικανό να ακολουθήσει μια εξαιρετικά ρητή, ξεκάθαρη οδηγία χωρίς fine-tuning — τα 5 test headlines ήταν επίσης σχετικά "εύκολα" (ξεκάθαρα θετικά/αρνητικά). Μικρό περιθώριο να φανεί η αξία του LoRA εδώ.
+
+### Δεύτερο πείραμα: `compare_vague_prompt.py` (ασαφές prompt, χωρίς JSON schema)
+
+Και τα δύο μοντέλα απάντησαν με ελεύθερο, αναλυτικό κείμενο (όχι JSON) — ο adapter **δεν γενικεύτηκε** σε νέο prompt format. Μικρή διαφορά μόνο σε ένα headline (πιο σύντομη απάντηση).
+
+**Το πραγματικό συμπέρασμα**: το LoRA **δεν έμαθε γενική ικανότητα "sentiment analysis"** — έμαθε ένα στενό, συγκεκριμένο mapping: *"σε ΑΥΤΟ το prompt format, απάντα με ΑΥΤΟ το JSON schema"*. Αυτό είναι αναμενόμενο με μόλις 55 παραδείγματα, όλα με τον ίδιο σταθερό prompt — θα χρειαζόταν πολύ περισσότερα, πιο ποικίλα training data (διαφορετικά prompts/formats) για πραγματική γενίκευση. Η αξία που πήραμε: αξιόπιστο, δομημένο output για το **συγκεκριμένο** production workflow (`lora_sentiment.py`), χωρίς πια να χρειάζεται RAG retrieval ή Ollama round-trip.
+
+### Integration: γιατί DAG task και όχι Ollama/FastAPI
+
+Ο LoRA adapter είναι σε **HuggingFace/PEFT format** — το Ollama τρέχει μοντέλα σε **GGUF format** (llama.cpp). Για να μπει στο Ollama θα χρειαζόταν merge του adapter στο base model + μετατροπή σε GGUF (μη τετριμμένο, δεν το κάναμε). Οι δύο ρεαλιστικές επιλογές ήταν:
+- **DAG task** (αυτό διαλέξαμε) — ταιριάζει φυσικά με batch/offline use case, δεν βαραίνει το ελαφρύ `finsight-api` container
+- FastAPI endpoint — θα πρόσθετε `torch`+`transformers`+`peft` (βαριές dependencies) στο API image, μόνιμη κατανάλωση μνήμης
+
+### Deployment trick: "ψήσιμο" του adapter μέσα στο image
+
+Ο adapter αποθηκεύεται αρχικά **μέσα** στο εφήμερο `docker run --rm` container — χάνεται μόλις το container κλείσει, εκτός αν γίνει volume mount (`-v .../lora_adapter:/app/lora_adapter`) κατά το training. Για το DAG task, αντί να χρειάζεται volume mount σε κάθε run, ο ήδη-εκπαιδευμένος adapter **αντιγράφεται μέσα στο Docker image** (`COPY lora_adapter ./lora_adapter` στο Dockerfile) — έτσι ταξιδεύει μαζί με τον κώδικα, χωρίς host-path περιπλοκές μέσα από το Airflow container. **Σημαντικό**: μετά από κάθε νέο training, χρειάζεται `docker build` ξανά ώστε ο νέος adapter να μπει στο image.
+
+### Πίνακας
+```sql
+lora_sentiment_analysis (symbol, headline, sentiment, recommendation, model, analyzed_at)
+```
+
+---
+
+
 
 ```sql
 -- Streaming data
@@ -632,6 +715,9 @@ llm_reports               ← LLM-generated reports + rag_answer column
 
 -- RAG
 document_chunks           ← pgvector embeddings (raw data only, no llm_reports)
+sentiment_examples        ← 40 curated few-shot phrases (pgvector), "skills material" για sentiment RAG
+llm_sentiment_analysis    ← LLM sentiment + BUY/SELL/HOLD recommendation, RAG-assisted, με matched_examples (explainability)
+lora_sentiment_analysis   ← ίδιο σκοπό, από το LoRA fine-tuned μοντέλο (χωρίς RAG/Ollama)
 
 -- Config
 watched_symbols           ← active symbols (source of truth)
@@ -789,4 +875,116 @@ Agent (π.χ. /agent/query): το LLM αποφασίζει δυναμικά πο
 
 ---
 
-*Επόμενα βήματα (roadmap): Kubernetes deployment (paused λόγω org-policy constraints σε Minikube), LoRA fine-tuning, AWS Bedrock/LLMOps.*
+## Παράρτημα: Command Cheat Sheet (PowerShell + psql)
+
+Όλες οι εντολές build/run/έλεγχος για κάθε νέο component, οργανωμένες μαζί για γρήγορη αναφορά.
+
+### RAG (`ai/rag/`)
+
+```powershell
+# Build
+docker build -t finsight-ai-rag ./ai/rag
+
+# Ingestion (γεμίζει το document_chunks — raw sources μόνο)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-rag python rag_ingestion.py
+
+# Retrieval test (χωρίς LLM generation, μόνο similarity search)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-rag python retrieval_test.py "How is AAPL performing?"
+```
+```sql
+-- Έλεγχος chunks
+SELECT symbol, source_table, created_at FROM document_chunks ORDER BY created_at DESC LIMIT 10;
+
+-- Καθαρισμός stale source (π.χ. αν αφαιρέθηκε source από το SOURCE_BUILDERS)
+DELETE FROM document_chunks WHERE source_table = 'llm_reports';
+```
+
+### LangGraph Agent (`ai/agent/`)
+
+```powershell
+docker build -t finsight-ai-agent ./ai/agent
+
+# Standalone test με ερώτηση
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-agent python agent.py "Which symbols are being tracked?"
+```
+
+### LLM Sentiment + Recommendation (`ai/llm_sentiment/`)
+
+```powershell
+docker build -t finsight-ai-llm-sentiment ./ai/llm_sentiment
+
+# Seeding (ΜΙΑ ΦΟΡΑ — γεμίζει το sentiment_examples)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-llm-sentiment python seed_examples.py
+
+# Batch analysis
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-llm-sentiment python llm_sentiment.py
+```
+```sql
+-- Έλεγχος curated παραδειγμάτων
+SELECT phrase, label, category FROM sentiment_examples ORDER BY category;
+
+-- Έλεγχος αναλύσεων, με explainability (ποια παραδείγματα χρησιμοποιήθηκαν)
+SELECT symbol, headline, sentiment, confidence, recommendation, reasoning, matched_examples
+FROM llm_sentiment_analysis ORDER BY analyzed_at DESC LIMIT 10;
+```
+
+### LoRA Fine-tuning (`ai/lora/`)
+
+```powershell
+# Build (χρειάζεται τον ήδη-εκπαιδευμένο adapter τοπικά ΠΡΙΝ το πρώτο "production" build)
+docker build -t finsight-ai-lora ./ai/lora
+
+# Export training data + training (ΜΕ volume mount ώστε ο adapter να ΜΗΝ χαθεί
+# όταν κλείσει το --rm container)
+docker run --rm --network finsight-ai_default --env-file .env `
+  -v ${PWD}/ai/lora/lora_adapter:/app/lora_adapter `
+  finsight-ai-lora sh -c "python export_training_data.py && python train_lora.py"
+
+# Σύγκριση πριν/μετά, ρητό JSON-schema prompt (ίδιο με το training)
+docker run --rm --network finsight-ai_default --env-file .env `
+  -v ${PWD}/ai/lora/lora_adapter:/app/lora_adapter `
+  finsight-ai-lora python compare_before_after.py
+
+# Σύγκριση πριν/μετά, ασαφές prompt (diagnostic — βλέπε τι πραγματικά "έμαθε")
+docker run --rm --network finsight-ai_default --env-file .env `
+  -v ${PWD}/ai/lora/lora_adapter:/app/lora_adapter `
+  finsight-ai-lora python compare_vague_prompt.py
+
+# Μετά το training: rebuild ΩΣΤΕ ο adapter να "ψηθεί" μέσα στο image
+# (χρειάζεται COPY lora_adapter ./lora_adapter στο Dockerfile)
+docker build -t finsight-ai-lora ./ai/lora
+
+# Production batch inference (ΧΩΡΙΣ volume mount — ο adapter είναι ήδη μέσα στο image)
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-lora python lora_sentiment.py
+```
+```sql
+SELECT symbol, sentiment, recommendation, model, analyzed_at
+FROM lora_sentiment_analysis ORDER BY analyzed_at DESC LIMIT 10;
+```
+
+### Γενικά, χρήσιμα σε όλα τα components
+
+```powershell
+# Δες logs ενός τρέχοντος container
+docker logs --tail 50 finsight-api
+
+# Μπες μέσα σε container για debugging
+docker exec -it finsight-postgres bash
+
+# Καθαρισμός docker build cache (αν κάτι "κολλάει" σε παλιό layer)
+docker build --no-cache -t <image-name> <path>
+
+# Restart ενός service μετά από αλλαγή στο docker-compose.yml
+docker compose up -d <service-name>
+```
+```sql
+-- Γρήγορος έλεγχος schema ενός πίνακα
+\d table_name
+
+-- Λίστα όλων των extensions (επιβεβαίωση ότι το pgvector είναι ενεργό)
+\dx
+```
+
+---
+
+*Επόμενα βήματα (roadmap): Kubernetes deployment (paused λόγω org-policy constraints σε Minikube), AWS Bedrock/LLMOps.*

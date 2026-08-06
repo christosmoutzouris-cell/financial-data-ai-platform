@@ -44,6 +44,8 @@ Yahoo Finance API
 - **Machine learning** — LSTM price prediction, feedforward NN for price direction, NN + rule-based sentiment classifiers
 - **Local LLM reports** — Ollama (Llama 3.2) generates natural-language financial summaries, entirely offline
 - **RAG (Retrieval-Augmented Generation)** — pgvector-backed semantic search over the platform's own data (snapshots, sentiment, predictions, historical performance), with symbol-scoped queries
+- **LLM sentiment + recommendation** — few-shot RAG-guided sentiment classification (BUY/SELL/HOLD) with full explainability (matched examples stored per decision)
+- **LoRA fine-tuning** — a small local model (Qwen2.5-0.5B) fine-tuned on FinSight's own sentiment data, distilling the few-shot RAG behavior into model weights for faster, retrieval-free batch inference
 - **Agentic AI** — a LangGraph ReAct agent that dynamically chooses which tool to call (snapshot lookup, semantic search, or symbol listing) based on the question, instead of following a fixed pipeline
 - **REST API** — FastAPI with automatic Swagger/OpenAPI docs
 
@@ -61,6 +63,7 @@ Yahoo Finance API
 | ML | PyTorch (LSTM, feedforward NN) |
 | LLM | Ollama (Llama 3.2), nomic-embed-text |
 | Agents | LangGraph, LangChain |
+| Fine-tuning | PyTorch, HuggingFace Transformers, PEFT (LoRA) |
 | API | FastAPI |
 | Containerization | Docker Compose |
 
@@ -80,7 +83,9 @@ finsight-ai/
 │   ├── neural_networks/        # sentiment NN + price direction NN
 │   ├── llm/                    # LLM reports + RAG answer generation
 │   ├── rag/                    # RAG ingestion (pgvector embeddings)
-│   └── agent/                  # standalone LangGraph agent (test script)
+│   ├── agent/                  # standalone LangGraph agent (test script)
+│   ├── llm_sentiment/           # RAG-assisted sentiment + BUY/SELL/HOLD
+│   └── lora/                    # LoRA fine-tuning (Qwen2.5-0.5B)
 ├── api/                       # FastAPI REST API (incl. RAG + agent endpoints)
 ├── dags/                      # Airflow DAGs
 ├── init-db/                   # Postgres init scripts
@@ -167,6 +172,7 @@ GET  /dashboard              consolidated view across all symbols
 POST /rag/query               RAG Q&A across all symbols
 POST /rag/query/{symbol}      RAG Q&A scoped to one symbol
 POST /agent/query             LangGraph agent — dynamic tool selection
+GET  /llm-sentiment/{symbol}  LLM sentiment + BUY/SELL/HOLD, with explainability
 ```
 
 Example:
@@ -237,8 +243,8 @@ This project runs identically on Mac, Linux, and Windows/WSL2 via Docker Compose
 - [x] LLM-generated reports (Ollama/Llama 3.2)
 - [x] RAG pipeline (pgvector + semantic search)
 - [x] LangGraph tool-using agent
+- [x] LoRA fine-tuning (Qwen2.5-0.5B, distilled from RAG-assisted sentiment)
 - [ ] Kubernetes deployment (paused — org policy constraints on local Minikube)
-- [ ] LoRA fine-tuning
 - [ ] AWS Bedrock / LLMOps
 
 ---
