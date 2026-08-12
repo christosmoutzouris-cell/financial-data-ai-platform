@@ -688,10 +688,173 @@ lora_sentiment_analysis (symbol, headline, sentiment, recommendation, model, ana
 
 ---
 
+## Phase 10 — Multi-Indicator Technical Signals (RSI, MACD, Bollinger Bands)
 
+### Το πρόβλημα με το μόνο MA5/MA20 crossover
+
+Ένα και μοναδικό signal (MA5 > MA20 → BULLISH) δίνει πολλά false positives. Λύση: **περισσότεροι, ανεξάρτητοι δείκτες που "ψηφίζουν" μαζί**, ώστε να χρειάζεται συμφωνία (>= 2 από 4) πριν βγει τελικό BUY/SELL.
+
+### Οι 3 νέοι δείκτες
+
+- **RSI (14 ticks)**: RSI<30 → oversold (BUY), RSI>70 → overbought (SELL)
+- **MACD (12/26/9)**: momentum — θετικό histogram → επιταχύνουσα ανοδική τάση
+- **Bollinger Bands (20 ticks, ±2σ)**: τιμή κάτω από κάτω band → στατιστικά "φθηνή"
+
+### Τεχνικό πρόβλημα: EMA είναι αναδρομικό
+
+Το RSI/MACD βασίζονται σε **Exponential Moving Average** — κάθε τιμή εξαρτάται από την προηγούμενη. Τα Spark `Window` functions δεν κάνουν αναδρομικούς υπολογισμούς. Λύση: **`groupBy("symbol").applyInPandas()`** — δεδομένα ανά symbol → pandas function με `.ewm()` → πίσω σε Spark DataFrame.
+
+### Composite Score (voting system)
+
+```
+ma_vote + rsi_vote + macd_vote + bb_vote = composite_score
+composite_score >= 2  → BUY
+composite_score <= -2 → SELL
+αλλιώς                 → HOLD
+```
+
+### Πού ενημερώθηκε
+
+`spark_jobs/bronze_to_silver.py` (RSI/MACD/Bollinger) · `spark_jobs/silver_to_gold.py` (composite_score/recommendation) · `dbt/models/staging/stg_stock_prices.sql` + `schema.yml` (νέες στήλες/tests) · `api/main.py` (`/prices`, `/dashboard`) · `ai/rag/rag_ingestion.py` (πλουσιότερο context) · `ai/llm/llm_reports.py` (καλύτερο prompt) · `ai/neural_networks/train_price_direction.py` (6→8 features, χρειάστηκε πλήρες retrain λόγω ασύμβατου schema).
+
+### Bugs που χρειάστηκαν διόρθωση
+
+1. **`ModuleNotFoundError: No module named 'pandas'`** στο Spark container → `pip install pandas pyarrow` σε master **και** worker
+2. **Schema mismatch σε `truncate=true` overwrite**: νέες στήλες σε ήδη υπάρχοντα πίνακα-στόχο δεν περνάνε με `truncate` mode. Λύση: `DROP TABLE ... CASCADE` (χρειάστηκε CASCADE γιατί το dbt view `stg_stock_prices` εξαρτιόταν από τον πίνακα) πριν το ξανά-write.
+
+---
+
+## Phase 11 — Kubernetes (Minikube)
+
+### Γιατί μόνο το FastAPI
+
+Το K8s ταιριάζει σε **stateless, μόνιμα-ζωντανά** services. Δεν ταιριάζει σε stateful (Postgres/Kafka — StatefulSets/PVC, πολύ πιο σύνθετο) ούτε σε one-off batch scripts (sentiment/LSTM/LLM/RAG/agent/LoRA — τρέχουν και τερματίζουν).
+
+### Εγκατάσταση με Scoop (όχι χειροκίνητο download)
+
+```powershell
+scoop install minikube
+```
+Το Scoop διαχειρίζεται αυτόματα PATH μέσω "shims" — καμία χειροκίνητη ρύθμιση.
+
+### Εκκίνηση cluster
+
+```powershell
+minikube start --driver=docker --cpus=4 --memory=6g
+kubectl get nodes
+```
+
+### Build image ΜΕΣΑ στο Minikube's Docker daemon
+
+```powershell
+& minikube docker-env --shell powershell | Invoke-Expression
+docker build -t finsight-api:local ./api
+minikube image ls | Select-String finsight
+```
+Το Minikube έχει δικό του, ξεχωριστό Docker daemon — χωρίς το `docker-env` switch, το image θα χτιζόταν στο λάθος daemon.
+
+### Deploy
+
+```powershell
+kubectl apply -f .
+kubectl get pods -n finsight
+```
+
+### Πρακτικά tests
+
+```powershell
+# Self-healing
+kubectl delete pod <pod-name> -n finsight
+kubectl get pods -n finsight -w   # νέο pod αυτόματα
+
+# Scaling
+kubectl scale deployment finsight-api -n finsight --replicas=4
+
+# Πρόσβαση (Windows+Docker driver χρειάζεται tunnel, ζωντανό μόνο όσο μένει ανοιχτό το terminal)
+minikube service finsight-api -n finsight --url
+
+# Dashboard (default namespace στο UI, χρειάζεται manual αλλαγή σε "finsight")
+minikube dashboard
+```
+
+---
+
+## Phase 12 — Databricks (Community/Free Edition)
+
+### Γιατί δεύτερο, ανεξάρτητο pipeline
+
+Δεν έχει πρόσβαση στο τοπικό Docker network (Kafka/Postgres), και δεν έχει νόημα να "διπλασιάσουμε" τα ήδη λειτουργικά AI components. Το νέο pipeline είναι αυτόνομο (yfinance μέσα σε notebook), ίδια Medallion λογική, με έμφαση σε Databricks-specific εργαλεία.
+
+### Notebooks
+
+```
+01_bronze_ingestion   → yfinance (period="3mo") → Delta table (append)
+02_silver_transform   → cleaning + MA5/MA20 + RSI/MACD/Bollinger
+03_gold_snapshot      → τελευταίο snapshot + composite BUY/SELL/HOLD
+04_mlflow_model       → RandomForestClassifier + MLflow tracking
+05_dlt_pipeline       → Silver+Gold σε Delta Live Tables (DLT) declarative μορφή
+```
+
+### Βασικές έννοιες
+
+- **Delta table**: ACID transactions, time travel, schema enforcement πάνω από Parquet
+- **`overwriteSchema=true`**: ρητά απαιτούμενο όταν αλλάζει schema σε `overwrite` (ίδιο πρόβλημα με JDBC schema mismatch, διαφορετική λύση)
+- **`%sql` / `%pip`**: cell magics για εναλλαγή γλώσσας/εγκατάσταση packages μέσα στο notebook
+- **Serverless cluster**: αυτόματη διαχείριση compute
+
+### Job vs Pipeline (DLT) — η βασική διαφορά
+
+| Σενάριο | Εργαλείο |
+|---|---|
+| Καθαρό ETL, αυτόματο dependency resolution + built-in data quality | **Pipeline (DLT)** |
+| ML training, dbt, custom scripts | **Job** |
+| Streaming/incremental data | **Pipeline (DLT)** |
+| Πλήρης έλεγχος πάνω στη λογική κάθε βήματος | **Job** |
+
+**Job**: χειροκίνητο "Depends on" wiring ανά task.
+```
+bronze_ingestion → silver_transform ──┬──→ gold_snapshot
+                                        └──→ mlflow_training   (παράλληλα, όχι μετά)
+```
+
+**Pipeline (DLT)**: δηλωτικό, αυτόματο dependency resolution από τα `dlt.read()` references:
+```python
+@dlt.table(name="silver_stock_prices_dlt")
+@dlt.expect_or_drop("valid_price", "close > 0")
+@dlt.expect("valid_rsi", "rsi14 BETWEEN 0 AND 100")
+def silver_stock_prices_dlt(): ...
+
+@dlt.table(name="gold_symbol_snapshot_dlt")
+def gold_symbol_snapshot_dlt():
+    silver = dlt.read("silver_stock_prices_dlt")   # ← αυτόματη σειρά εκτέλεσης
+```
+Το `01_bronze_ingestion` παραμένει Job task (εξωτερικό API call με side effects — ασύμβατο με τη δηλωτική φύση DLT).
+
+### MLflow — experiment tracking
+
+```python
+mlflow.set_experiment("/Users/<email>/finsight_price_direction")
+with mlflow.start_run(run_name="random_forest_v1"):
+    model = RandomForestClassifier(n_estimators=100, max_depth=5)
+    model.fit(X_train, y_train)
+    mlflow.log_param("n_estimators", 100)
+    mlflow.log_metric("accuracy", acc)
+    mlflow.sklearn.log_model(model, "model")
+```
+Κάθε `start_run()` = νέο, μοναδικό run. Αν δεν εμφανίζεται αυτόματα στο sidebar "Experiments" tab: **Workspace → Users → <email> → <experiment name>**. Πρώτο αποτέλεσμα: accuracy 0.528 (οριακά > τυχαίο) — αναμενόμενο, ο στόχος ήταν το workflow, όχι η ακρίβεια.
+
+### SQL Alert
 
 ```sql
--- Streaming data
+SELECT COUNT(*) AS sell_count
+FROM finsight.gold_symbol_snapshot_dlt
+WHERE recommendation = 'SELL'
+```
+Condition: `sell_count > 0` → email notification. Χρησιμοποιούμε `COUNT(*)` γιατί τα Databricks Alerts συγκρίνουν μία μοναδική τιμή, όχι λίστα.
+
+---
+
+
 stock_prices              ← Bronze: raw ticks από Kafka
 stock_prices_silver       ← Silver: cleaned + MA5/MA20
 gold_daily_metrics        ← Gold: daily OHLCV aggregation
@@ -985,6 +1148,54 @@ docker compose up -d <service-name>
 \dx
 ```
 
+### Multi-indicator Spark/dbt (Phase 10)
+
+```powershell
+# Επανάληψη πλήρους Bronze→Silver→Gold μετά από schema change (νέες στήλες)
+docker exec finsight-postgres psql -U finsight -d finsight_db -c "DROP TABLE stock_prices_silver CASCADE;"
+
+docker exec finsight-spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.postgresql:postgresql:42.7.3 /opt/spark_jobs/bronze_to_silver.py
+docker exec finsight-spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.postgresql:postgresql:42.7.3 /opt/spark_jobs/silver_to_gold.py
+
+# pandas/pyarrow (χρειάζεται για applyInPandas — RSI/MACD)
+docker exec -u root finsight-spark-master pip install pandas pyarrow
+docker exec -u root finsight-spark-worker pip install pandas pyarrow
+
+docker exec finsight-dbt dbt run
+docker exec finsight-dbt dbt test
+
+# NN retrain μετά από feature change (ασύμβατο παλιό μοντέλο)
+docker run --rm -v finsight-ai_nn_models:/app/models busybox rm -f /app/models/price_direction_nn.pt /app/models/price_direction_scaler.json
+docker run --rm -v finsight-ai_nn_models:/app/models busybox ls -la /app/models
+docker build --no-cache -t finsight-ai-neural-networks ./ai/neural_networks
+docker run --rm --network finsight-ai_default --env-file .env finsight-ai-neural-networks python train_price_direction.py
+```
+```sql
+SELECT symbol, price, rsi14, macd_hist FROM stock_prices_silver ORDER BY event_time DESC LIMIT 5;
+SELECT symbol, price, ma5_signal, composite_score, recommendation FROM gold_symbol_snapshot;
+```
+
+### Kubernetes / Minikube (Phase 11)
+
+```powershell
+scoop install minikube
+minikube start --driver=docker --cpus=4 --memory=6g
+kubectl get nodes
+
+& minikube docker-env --shell powershell | Invoke-Expression
+docker build -t finsight-api:local ./api
+minikube image ls | Select-String finsight
+
+kubectl apply -f .
+kubectl get pods -n finsight
+kubectl get pods -n finsight -w
+
+kubectl delete pod <pod-name> -n finsight          # test self-healing
+kubectl scale deployment finsight-api -n finsight --replicas=4
+minikube service finsight-api -n finsight --url
+minikube dashboard
+```
+
 ---
 
-*Επόμενα βήματα (roadmap): Kubernetes deployment (paused λόγω org-policy constraints σε Minikube), AWS Bedrock/LLMOps.*
+*Επόμενα βήματα (roadmap): AWS Bedrock/LLMOps, Power BI dashboard πάνω στο FinSight.*

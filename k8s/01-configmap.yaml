@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: finsight-api-config
+  namespace: finsight
+data:
+  DB_HOST: "finsight-postgres-external"   # βλέπε 02-external-postgres.yaml
+  DB_PORT: "5432"
+  DB_NAME: "finsight_db"
+  API_PORT: "8088"
+  LOG_LEVEL: "info"

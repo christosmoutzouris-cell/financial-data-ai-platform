@@ -5,15 +5,21 @@ Neural Network για Price Direction Prediction
 - LSTM: προβλέπει ακριβή τιμή ($307.66)
 - Αυτό NN: προβλέπει κατεύθυνση (UP/DOWN) — πιο χρήσιμο στην πράξη
 
-Features που χρησιμοποιεί:
+Features που χρησιμοποιεί (ΝΕΟ: 8 αντί για 6):
 - price_change: αλλαγή τιμής
 - pct_change: % αλλαγή
-- ma5, ma20: moving averages
-- ma5_signal: BULLISH/BEARISH
+- ma5, ma20: moving averages (normalized)
 - volume: όγκος συναλλαγών
+- ma5_vs_ma20: διαφορά MA5/MA20 (normalized)
+- rsi14: Relative Strength Index (ΝΕΟ)
+- macd_hist: MACD histogram (ΝΕΟ)
 
 Αρχιτεκτονική:
-[6 features] → Linear(64) → ReLU → Dropout → Linear(32) → ReLU → Linear(2) → UP/DOWN
+[8 features] → Linear(64) → ReLU → Dropout → Linear(32) → ReLU → Linear(2) → UP/DOWN
+
+ΣΗΜΑΝΤΙΚΟ: επειδή το input_dim άλλαξε (6 → 8), ένα ήδη αποθηκευμένο μοντέλο
+από πριν ΔΕΝ είναι συμβατό — πρέπει να διαγραφεί πριν ξανατρέξει αυτό το
+script, αλλιώς το load_state_dict() θα σκάσει με shape mismatch.
 """
 
 import os
@@ -48,11 +54,11 @@ class PriceDirectionNN(nn.Module):
     χρησιμοποιεί aggregated features αντί για sequences.
 
     Κάθε Linear layer μαθαίνει διαφορετικό επίπεδο abstraction:
-    Layer 1: βασικές σχέσεις (price_change vs volume)
+    Layer 1: βασικές σχέσεις (price_change vs volume vs RSI)
     Layer 2: σύνθετα patterns
     Layer 3: τελική απόφαση UP/DOWN
     """
-    def __init__(self, input_dim=6):
+    def __init__(self, input_dim=8):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, 64),
@@ -72,7 +78,8 @@ class PriceDirectionNN(nn.Module):
 def load_training_data():
     """
     Φορτώνει δεδομένα από silver layer για training.
-    Features: price_change, pct_change, ma5, ma20, volume, ma5_vs_ma20
+    Features: price_change, pct_change, ma5, ma20, volume, ma5_vs_ma20,
+              rsi14, macd_hist (ΝΕΑ)
     Label: 1 αν η επόμενη τιμή > τρέχουσα, αλλιώς 0
     """
     conn = get_connection()
@@ -82,12 +89,15 @@ def load_training_data():
     for symbol in symbols:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT price, price_change, pct_change, ma5, ma20, volume
+            SELECT price, price_change, pct_change, ma5, ma20, volume,
+                   rsi14, macd_hist
             FROM stock_prices_silver
             WHERE symbol = %s
             AND price_change IS NOT NULL
             AND ma5 IS NOT NULL
             AND ma20 IS NOT NULL
+            AND rsi14 IS NOT NULL
+            AND macd_hist IS NOT NULL
             ORDER BY event_time ASC
             LIMIT 3000
         """, (symbol,))
@@ -95,7 +105,7 @@ def load_training_data():
         cursor.close()
 
         for i in range(len(rows) - 1):
-            price, price_change, pct_change, ma5, ma20, volume = rows[i]
+            price, price_change, pct_change, ma5, ma20, volume, rsi14, macd_hist = rows[i]
             next_price = rows[i + 1][0]
 
             # Feature: διαφορά ma5 από ma20 (normalized)
@@ -110,6 +120,8 @@ def load_training_data():
                 float(ma20 or 0) / float(price),     # normalized
                 float(volume or 0) / 1_000_000,      # σε εκατομμύρια
                 ma5_vs_ma20,
+                float(rsi14 or 0),                    # ΝΕΟ — ήδη σε κλίμακα 0-100
+                float(macd_hist or 0),                 # ΝΕΟ
                 label
             ])
 
@@ -191,19 +203,23 @@ def predict_and_save(model, scaler_mean, scaler_scale):
 
     for symbol in symbols:
         cursor.execute("""
-            SELECT price, price_change, pct_change, ma5, ma20, volume
+            SELECT price, price_change, pct_change, ma5, ma20, volume,
+                   rsi14, macd_hist
             FROM stock_prices_silver
             WHERE symbol = %s
             AND price_change IS NOT NULL
             AND ma5 IS NOT NULL
+            AND rsi14 IS NOT NULL
+            AND macd_hist IS NOT NULL
             ORDER BY event_time DESC
             LIMIT 1
         """, (symbol,))
         row = cursor.fetchone()
         if not row:
+            log.warning(f"{symbol}: no row with non-null rsi14/macd_hist yet — skipping")
             continue
 
-        price, price_change, pct_change, ma5, ma20, volume = row
+        price, price_change, pct_change, ma5, ma20, volume, rsi14, macd_hist = row
         ma5_vs_ma20 = float(ma5 - ma20) / float(ma20) if ma20 else 0
 
         features = np.array([[
@@ -212,7 +228,9 @@ def predict_and_save(model, scaler_mean, scaler_scale):
             float(ma5 or 0) / float(price),
             float(ma20 or 0) / float(price),
             float(volume or 0) / 1_000_000,
-            ma5_vs_ma20
+            ma5_vs_ma20,
+            float(rsi14 or 0),
+            float(macd_hist or 0),
         ]])
 
         # Normalize με saved scaler

@@ -200,7 +200,8 @@ def get_prices(symbol: str, limit: int = 10):
     try:
         # Gold snapshot — τελευταία τιμή με signals
         cursor.execute("""
-            SELECT symbol, price, ma5, ma20, ma5_signal, pct_change, volume, event_time
+            SELECT symbol, price, ma5, ma20, ma5_signal, pct_change, volume, event_time,
+                   rsi14, macd, macd_hist, bb_upper, bb_lower, composite_score, recommendation
             FROM gold_symbol_snapshot
             WHERE symbol = %s
         """, (symbol.upper(),))
@@ -528,46 +529,50 @@ def get_dashboard():
     try:
         # Gold snapshots για όλα τα symbols
         cursor.execute("""
-            SELECT
-                g.symbol,
-                g.price,
-                g.ma5,
-                g.ma20,
-                g.ma5_signal,
-                g.pct_change,
-                s.sentiment,
-                s.confidence as sentiment_confidence,
-                p.predicted_direction as lstm_direction,
-                p.predicted_change as lstm_change,
-                d.predicted_dir as nn_direction,
-                l.report as llm_report
-            FROM gold_symbol_snapshot g
-            LEFT JOIN LATERAL (
-                SELECT sentiment, confidence
-                FROM sentiment_scores
-                WHERE symbol = g.symbol
-                ORDER BY analyzed_at DESC LIMIT 1
-            ) s ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT predicted_direction, predicted_change
-                FROM price_predictions
-                WHERE symbol = g.symbol
-                ORDER BY predicted_at DESC LIMIT 1
-            ) p ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT predicted_dir
-                FROM price_direction_predictions
-                WHERE symbol = g.symbol
-                ORDER BY predicted_at DESC LIMIT 1
-            ) d ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT report
-                FROM llm_reports
-                WHERE symbol = g.symbol
-                ORDER BY generated_at DESC LIMIT 1
-            ) l ON TRUE
-            ORDER BY g.symbol
-        """)
+           SELECT
+               g.symbol,
+               g.price,
+               g.ma5,
+               g.ma20,
+               g.ma5_signal,
+               g.pct_change,
+               g.rsi14,
+               g.macd_hist,
+               g.composite_score,
+               g.recommendation,
+               s.sentiment,
+               s.confidence as sentiment_confidence,
+               p.predicted_direction as lstm_direction,
+               p.predicted_change as lstm_change,
+               d.predicted_dir as nn_direction,
+               l.report as llm_report
+           FROM gold_symbol_snapshot g
+           LEFT JOIN LATERAL (
+               SELECT sentiment, confidence
+               FROM sentiment_scores
+               WHERE symbol = g.symbol
+               ORDER BY analyzed_at DESC LIMIT 1
+           ) s ON TRUE
+           LEFT JOIN LATERAL (
+               SELECT predicted_direction, predicted_change
+               FROM price_predictions
+               WHERE symbol = g.symbol
+               ORDER BY predicted_at DESC LIMIT 1
+           ) p ON TRUE
+           LEFT JOIN LATERAL (
+               SELECT predicted_dir
+               FROM price_direction_predictions
+               WHERE symbol = g.symbol
+               ORDER BY predicted_at DESC LIMIT 1
+           ) d ON TRUE
+           LEFT JOIN LATERAL (
+               SELECT report
+               FROM llm_reports
+               WHERE symbol = g.symbol
+               ORDER BY generated_at DESC LIMIT 1
+           ) l ON TRUE
+           ORDER BY g.symbol
+       """)
         rows = [dict(r) for r in cursor.fetchall()]
 
         return {

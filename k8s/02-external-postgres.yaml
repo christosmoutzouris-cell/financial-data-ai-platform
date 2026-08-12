@@ -1,0 +1,14 @@
+# Το FinSight Postgres τρέχει ήδη σε Docker Compose (finsight-postgres) εκτός Minikube.
+# Αντί να το μεταφέρουμε μέσα στο cluster (θα το κάνουμε αργότερα ίσως ως StatefulSet),
+# χρησιμοποιούμε ένα ExternalName Service ώστε τα Pods να το βλέπουν σαν να είναι "μέσα".
+#
+# Το host.minikube.internal δείχνει πάντα στη host machine σου (Mac/Windows/Linux)
+# όταν τρέχεις `minikube start`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: finsight-postgres-external
+  namespace: finsight
+spec:
+  type: ExternalName
+  externalName: host.minikube.internal

@@ -65,19 +65,22 @@ def get_symbols(cur) -> list[str]:
 
 def build_snapshot_doc(cur, symbol):
     cur.execute(
-        "SELECT price, ma5, ma20, ma5_signal, pct_change FROM gold_symbol_snapshot "
-        "WHERE symbol = %s;", (symbol,)
+        "SELECT price, ma5, ma20, ma5_signal, pct_change, "
+        "rsi14, macd_hist, bb_upper, bb_lower, composite_score, recommendation "
+        "FROM gold_symbol_snapshot WHERE symbol = %s;", (symbol,)
     )
     row = cur.fetchone()
     if not row:
         return None
-    price, ma5, ma20, ma5_signal, pct_change = row
+    price, ma5, ma20, ma5_signal, pct_change, rsi14, macd_hist, bb_upper, bb_lower, composite_score, recommendation = row
     text = (
         f"{symbol} latest snapshot: price ${price}, 5-day moving average ${ma5}, "
         f"20-day moving average ${ma20}, MA5 signal is {ma5_signal}, "
-        f"percentage change {pct_change}%."
+        f"percentage change {pct_change}%. Technical indicators: RSI(14)={rsi14}, "
+        f"MACD histogram={macd_hist}, Bollinger Bands upper=${bb_upper} lower=${bb_lower}. "
+        f"Composite multi-indicator score is {composite_score}, overall recommendation: {recommendation}."
     )
-    return text, {"price": float(price) if price else None, "ma5_signal": ma5_signal}
+    return text, {"price": float(price) if price else None, "recommendation": recommendation}
 
 
 def build_sentiment_doc(cur, symbol):

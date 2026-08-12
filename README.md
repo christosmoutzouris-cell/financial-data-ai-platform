@@ -46,6 +46,9 @@ Yahoo Finance API
 - **RAG (Retrieval-Augmented Generation)** — pgvector-backed semantic search over the platform's own data (snapshots, sentiment, predictions, historical performance), with symbol-scoped queries
 - **LLM sentiment + recommendation** — few-shot RAG-guided sentiment classification (BUY/SELL/HOLD) with full explainability (matched examples stored per decision)
 - **LoRA fine-tuning** — a small local model (Qwen2.5-0.5B) fine-tuned on FinSight's own sentiment data, distilling the few-shot RAG behavior into model weights for faster, retrieval-free batch inference
+- **Multi-indicator technical signals** — RSI, MACD, and Bollinger Bands computed alongside moving averages, combined into a composite BUY/SELL/HOLD voting system
+- **Kubernetes deployment** — the FastAPI service running on a real (local) Kubernetes cluster via Minikube, with self-healing and horizontal scaling
+- **Databricks pipeline** — an independent Medallion pipeline (Bronze/Silver/Gold) in Databricks Community Edition, orchestrated via both a Databricks Job and a declarative Delta Live Tables pipeline, with MLflow experiment tracking and SQL Alerts
 - **Agentic AI** — a LangGraph ReAct agent that dynamically chooses which tool to call (snapshot lookup, semantic search, or symbol listing) based on the question, instead of following a fixed pipeline
 - **REST API** — FastAPI with automatic Swagger/OpenAPI docs
 
@@ -64,6 +67,8 @@ Yahoo Finance API
 | LLM | Ollama (Llama 3.2), nomic-embed-text |
 | Agents | LangGraph, LangChain |
 | Fine-tuning | PyTorch, HuggingFace Transformers, PEFT (LoRA) |
+| Orchestration (cloud) | Kubernetes (Minikube) |
+| Data platform (cloud) | Databricks (Delta Lake, Delta Live Tables, MLflow, SQL Alerts) |
 | API | FastAPI |
 | Containerization | Docker Compose |
 
@@ -244,7 +249,10 @@ This project runs identically on Mac, Linux, and Windows/WSL2 via Docker Compose
 - [x] RAG pipeline (pgvector + semantic search)
 - [x] LangGraph tool-using agent
 - [x] LoRA fine-tuning (Qwen2.5-0.5B, distilled from RAG-assisted sentiment)
-- [ ] Kubernetes deployment (paused — org policy constraints on local Minikube)
+- [x] Multi-indicator technical signals (RSI, MACD, Bollinger Bands, composite BUY/SELL/HOLD)
+- [x] Kubernetes deployment (Minikube — FastAPI, self-healing, scaling)
+- [x] Databricks pipeline (Medallion + Jobs + Delta Live Tables + MLflow + SQL Alerts)
+- [ ] Power BI dashboard
 - [ ] AWS Bedrock / LLMOps
 
 ---

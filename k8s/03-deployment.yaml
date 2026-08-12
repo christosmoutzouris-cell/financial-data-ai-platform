@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finsight-api
+  namespace: finsight
+  labels:
+    app: finsight-api
+spec:
+  replicas: 2                      # 2 pods -> βλέπεις load balancing μέσω του Service
+  selector:
+    matchLabels:
+      app: finsight-api
+  strategy:
+    type: RollingUpdate            # zero-downtime deploys (θα το δοκιμάσουμε στο README)
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: finsight-api
+    spec:
+      containers:
+        - name: finsight-api
+          image: finsight-api:local     # χτίζεται τοπικά, βλ. README βήμα 2
+          imagePullPolicy: Never        # δεν ψάχνει σε registry, χρησιμοποιεί το local Docker daemon του Minikube
+          ports:
+            - containerPort: 8088
+          envFrom:
+            - configMapRef:
+                name: finsight-api-config
+            - secretRef:
+                name: finsight-api-secret
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:              # πότε το pod μπαίνει στο "ready" και δέχεται traffic
+            httpGet:
+              path: /
+              port: 8088
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:               # αν αποτύχει επανειλημμένα, το K8s κάνει restart το pod
+            httpGet:
+              path: /
+              port: 8088
+            initialDelaySeconds: 15
+            periodSeconds: 20

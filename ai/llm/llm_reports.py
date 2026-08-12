@@ -55,7 +55,8 @@ def get_symbol_data(symbol: str) -> dict:
 
     try:
         cursor.execute("""
-            SELECT price, ma5, ma20, ma5_signal, pct_change, volume
+            SELECT price, ma5, ma20, ma5_signal, pct_change, volume,
+                   rsi14, macd_hist, composite_score, recommendation
             FROM gold_symbol_snapshot WHERE symbol = %s
         """, (symbol,))
         row = cursor.fetchone()
@@ -66,6 +67,10 @@ def get_symbol_data(symbol: str) -> dict:
             data["ma5_signal"] = row[3]
             data["pct_change"] = float(row[4]) if row[4] else 0
             data["volume"]     = int(row[5]) if row[5] else 0
+            data["rsi14"]           = float(row[6]) if row[6] is not None else None
+            data["macd_hist"]       = float(row[7]) if row[7] is not None else None
+            data["composite_score"] = int(row[8]) if row[8] is not None else None
+            data["recommendation"]  = row[9]
     except Exception as e:
         log.warning(f"{symbol}: gold_symbol_snapshot not available — {e}")
 
@@ -193,6 +198,8 @@ CURRENT DATA:
 - MA5 Signal: {data.get('ma5_signal', 'N/A')}
 - Daily Return: {data.get('daily_return', 0):+.2f}%
 - Volume: {data.get('volume', 0):,}
+- RSI(14): {data.get('rsi14', 'N/A')} | MACD histogram: {data.get('macd_hist', 'N/A')}
+- Composite technical score: {data.get('composite_score', 'N/A')} → {data.get('recommendation', 'N/A')}
 
 
 

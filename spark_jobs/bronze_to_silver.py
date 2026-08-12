@@ -9,16 +9,19 @@ Spark Job: Bronze → Silver
 - Φιλτράρει invalid τιμές
 - Προσθέτει moving averages (MA5, MA20)
 - Προσθέτει price_change και pct_change
+- (ΝΕΟ) Προσθέτει RSI, MACD, Bollinger Bands — υπολογισμένα πάνω στα
+  τελευταία Ν ticks ανά symbol (ίδια λογική με το ήδη υπάρχον MA5/MA20,
+  όχι ημερήσια δεδομένα όπως θα ήταν σε ένα daily-close dataset)
 - Γράφει στον πίνακα stock_prices_silver
 """
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
+from pyspark.sql.types import StructType, StructField, DoubleType
+import pandas as pd
 
 # ── Spark Session ──────────────────────────────────────────────────────────
-# Το SparkSession είναι το entry point — χωρίς αυτό δεν γίνεται τίποτα
-# .master("spark://spark-master:7077") = συνδέεται στον cluster μας
 spark = SparkSession.builder \
     .appName("FinSight Bronze to Silver") \
     .master("spark://spark-master:7077") \
@@ -42,15 +45,13 @@ print("  Bronze → Silver transformation")
 print("=" * 50)
 
 # ── Step 1: Διάβασε Bronze ─────────────────────────────────────────────────
-# Το Spark διαβάζει όλο τον πίνακα ως DataFrame
-# DataFrame = σαν pandas DataFrame αλλά distributed
-print("\n[1/5] Διαβάζω Bronze layer...")
+print("\n[1/6] Διαβάζω Bronze layer...")
 bronze_df = spark.read.jdbc(url=PG_URL, table="stock_prices", properties=PG_PROPS)
 total_bronze = bronze_df.count()
 print(f"      {total_bronze} rows στο Bronze")
 
 # ── Step 2: Cleaning ───────────────────────────────────────────────────────
-print("\n[2/5] Cleaning...")
+print("\n[2/6] Cleaning...")
 
 silver_df = bronze_df \
     .filter(F.col("price") > 0) \
@@ -62,9 +63,7 @@ print(f"      {silver_df.count()} rows μετά το cleaning "
       f"(αφαιρέθηκαν {total_bronze - silver_df.count()})")
 
 # ── Step 3: Moving Averages ────────────────────────────────────────────────
-# Window function: υπολογίζει για κάθε row λαμβάνοντας υπόψη
-# τα προηγούμενα N rows του ίδιου symbol, ταξινομημένα χρονολογικά
-print("\n[3/5] Υπολογίζω moving averages...")
+print("\n[3/6] Υπολογίζω moving averages...")
 
 window_5  = Window.partitionBy("symbol").orderBy("event_time").rowsBetween(-4, 0)
 window_20 = Window.partitionBy("symbol").orderBy("event_time").rowsBetween(-19, 0)
@@ -80,29 +79,88 @@ silver_df = silver_df \
     ) \
     .drop("prev_price")
 
-# ── Step 4: Προσθήκη metadata ──────────────────────────────────────────────
-print("\n[4/5] Προσθήκη metadata...")
+# ── Step 4: RSI / MACD / Bollinger Bands (ΝΕΟ) ─────────────────────────────
+# Το RSI και το MACD βασίζονται σε Exponential Moving Average (EMA) — κάθε
+# τιμή εξαρτάται αναδρομικά από την προηγούμενη EMA τιμή. Τα native Spark
+# window functions δεν υποστηρίζουν αναδρομικούς υπολογισμούς, γι' αυτό
+# χρησιμοποιούμε applyInPandas: παίρνουμε τα δεδομένα ΑΝΑ SYMBOL (ώστε το
+# RSI της AAPL να μην "βλέπει" τιμές της TSLA), τα δίνουμε σε μια κανονική
+# pandas function που έχει έτοιμο .ewm() ακριβώς γι' αυτή τη δουλειά, και τα
+# ξαναγυρίζουμε σε Spark DataFrame.
+print("\n[4/6] Υπολογίζω RSI, MACD, Bollinger Bands...")
+
+def compute_indicators(pdf: pd.DataFrame) -> pd.DataFrame:
+    pdf = pdf.sort_values("event_time").reset_index(drop=True)
+
+    # RSI (14 ticks)
+    delta = pdf["price"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.rolling(window=14, min_periods=14).mean()
+    avg_loss = loss.rolling(window=14, min_periods=14).mean()
+    rs = avg_gain / avg_loss
+    pdf["rsi14"] = 100 - (100 / (1 + rs))
+
+    # MACD (12/26/9 — το standard setup, εδώ σε ticks αντί για ημέρες)
+    ema12 = pdf["price"].ewm(span=12, adjust=False).mean()
+    ema26 = pdf["price"].ewm(span=26, adjust=False).mean()
+    pdf["macd"] = ema12 - ema26
+    pdf["macd_signal_line"] = pdf["macd"].ewm(span=9, adjust=False).mean()
+    pdf["macd_hist"] = pdf["macd"] - pdf["macd_signal_line"]
+
+    # Bollinger Bands (20 ticks, 2 τυπικές αποκλίσεις)
+    sma20 = pdf["price"].rolling(window=20, min_periods=20).mean()
+    std20 = pdf["price"].rolling(window=20, min_periods=20).std()
+    pdf["bb_upper"] = sma20 + 2 * std20
+    pdf["bb_lower"] = sma20 - 2 * std20
+
+    return pdf
+
+indicator_schema = StructType(
+    silver_df.schema.fields + [
+        StructField("rsi14", DoubleType()),
+        StructField("macd", DoubleType()),
+        StructField("macd_signal_line", DoubleType()),
+        StructField("macd_hist", DoubleType()),
+        StructField("bb_upper", DoubleType()),
+        StructField("bb_lower", DoubleType()),
+    ]
+)
+
+silver_df = silver_df.groupBy("symbol").applyInPandas(compute_indicators, schema=indicator_schema)
+
+# Στρογγυλοποίηση, ίδιο στυλ με τα υπόλοιπα numeric columns
+silver_df = silver_df \
+    .withColumn("rsi14", F.round("rsi14", 4)) \
+    .withColumn("macd", F.round("macd", 6)) \
+    .withColumn("macd_signal_line", F.round("macd_signal_line", 6)) \
+    .withColumn("macd_hist", F.round("macd_hist", 6)) \
+    .withColumn("bb_upper", F.round("bb_upper", 4)) \
+    .withColumn("bb_lower", F.round("bb_lower", 4))
+
+# ── Step 5: Προσθήκη metadata ──────────────────────────────────────────────
+print("\n[5/6] Προσθήκη metadata...")
 
 silver_df = silver_df \
     .withColumn("processed_at", F.current_timestamp()) \
     .withColumn("layer", F.lit("silver"))
 
-# ── Step 5: Γράψε Silver ───────────────────────────────────────────────────
-print("\n[5/5] Γράφω Silver layer στη PostgreSQL...")
+# ── Step 6: Γράψε Silver ───────────────────────────────────────────────────
+print("\n[6/6] Γράφω Silver layer στη PostgreSQL...")
 
 silver_df.write \
     .option("truncate", "true") \
     .jdbc(
         url=PG_URL,
         table="stock_prices_silver",
-        mode="overwrite",    # overwrite: αντικαθιστά κάθε φορά
+        mode="overwrite",
         properties=PG_PROPS
     )
 
 final_count = silver_df.count()
 print(f"\n✓ Silver layer: {final_count} rows")
 print("\nSample data:")
-silver_df.select("symbol", "price", "ma5", "ma20", "pct_change", "event_time") \
+silver_df.select("symbol", "price", "ma5", "ma20", "pct_change", "rsi14", "macd_hist", "event_time") \
          .orderBy("symbol", "event_time") \
          .show(10, truncate=False)
 
@@ -113,5 +171,5 @@ print("=" * 50)
 
 
 
-# RUN SPARK JOB 
+# RUN SPARK JOB
 # docker exec finsight-spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.postgresql:postgresql:42.7.3 /opt/spark_jobs/bronze_to_silver.py

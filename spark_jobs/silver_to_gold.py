@@ -3,6 +3,12 @@ Spark Job: Silver → Gold
 
 Διαβάζει Silver layer και δημιουργεί aggregated metrics
 έτοιμα για dashboard και AI analysis.
+
+(ΝΕΟ) Το gold_symbol_snapshot τώρα περιλαμβάνει composite multi-indicator
+recommendation (BUY/SELL/HOLD), συνδυάζοντας 4 δείκτες αντί μόνο για το
+MA5 crossover — ίδια λογική "voting" με το αντίστοιχο πείραμα στο
+Databricks (κάθε δείκτης ψηφίζει +1/-1/0, χρειάζονται τουλάχιστον 2/4 να
+συμφωνούν για τελικό BUY/SELL, αλλιώς HOLD).
 """
 
 from pyspark.sql import SparkSession
@@ -35,7 +41,6 @@ silver_df = spark.read.jdbc(url=PG_URL, table="stock_prices_silver", properties=
 print(f"\nΔιάβασα {silver_df.count()} rows από Silver")
 
 # ── Gold Table 1: Daily metrics per symbol ─────────────────────────────────
-# Aggregation ανά symbol ανά ημέρα
 print("\nΔημιουργώ gold_daily_metrics...")
 
 gold_daily = silver_df \
@@ -75,11 +80,46 @@ gold_snapshot = silver_df \
     .filter(F.col("rank") == 1) \
     .select(
         "symbol", "price", "ma5", "ma20",
-        "pct_change", "volume", "event_time"
+        "pct_change", "volume", "event_time",
+        "rsi14", "macd", "macd_signal_line", "macd_hist",
+        "bb_upper", "bb_lower",
     ) \
     .withColumn("ma5_signal",
         F.when(F.col("price") > F.col("ma5"), "BULLISH")
          .otherwise("BEARISH")
+    )
+
+# ── Composite multi-indicator score (ΝΕΟ) ──────────────────────────────────
+# Κάθε δείκτης "ψηφίζει" +1 (bullish), -1 (bearish), ή 0 (ουδέτερος/άγνωστος
+# ακόμα — π.χ. RSI χρειάζεται 14 ticks ιστορικού πριν έχει τιμή).
+gold_snapshot = gold_snapshot \
+    .withColumn("ma_vote",
+        F.when(F.col("ma5") > F.col("ma20"), 1)
+         .when(F.col("ma5") < F.col("ma20"), -1)
+         .otherwise(0)
+    ) \
+    .withColumn("rsi_vote",
+        F.when(F.col("rsi14") < 30, 1)
+         .when(F.col("rsi14") > 70, -1)
+         .otherwise(0)
+    ) \
+    .withColumn("macd_vote",
+        F.when(F.col("macd_hist") > 0, 1)
+         .when(F.col("macd_hist") < 0, -1)
+         .otherwise(0)
+    ) \
+    .withColumn("bb_vote",
+        F.when(F.col("price") < F.col("bb_lower"), 1)
+         .when(F.col("price") > F.col("bb_upper"), -1)
+         .otherwise(0)
+    ) \
+    .withColumn("composite_score",
+        F.col("ma_vote") + F.col("rsi_vote") + F.col("macd_vote") + F.col("bb_vote")
+    ) \
+    .withColumn("recommendation",
+        F.when(F.col("composite_score") >= 2, "BUY")
+         .when(F.col("composite_score") <= -2, "SELL")
+         .otherwise("HOLD")
     ) \
     .withColumn("processed_at", F.current_timestamp())
 
@@ -92,8 +132,10 @@ gold_snapshot.write \
 print(f"✓ gold_symbol_snapshot: {gold_snapshot.count()} rows")
 
 print("\nLatest snapshot:")
-gold_snapshot.select("symbol", "price", "ma5", "ma20", "ma5_signal", "pct_change") \
-             .show(truncate=False)
+gold_snapshot.select(
+    "symbol", "price", "ma5_signal", "rsi14", "macd_hist",
+    "composite_score", "recommendation"
+).show(truncate=False)
 
 spark.stop()
 print("=" * 50)
@@ -106,8 +148,8 @@ print("=" * 50)
 
 # RUN SPARK JOB docker exec finsight-spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.postgresql:postgresql:42.7.3 /opt/spark_jobs/silver_to_gold.py
 
-# CHECKS 
+# CHECKS
 #docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT count(*) as bronze FROM stock_prices; "
 #docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT count(*) as silver FROM stock_prices_silver;"
-#docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT symbol, price, ma5, ma20, pct_change FROM stock_prices_silver ORDER BY event_time DESC LIMIT 5;"
-#docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT symbol, price, ma5_signal, pct_change FROM gold_symbol_snapshot;"
+#docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT symbol, price, ma5, ma20, pct_change, rsi14, macd_hist FROM stock_prices_silver ORDER BY event_time DESC LIMIT 5;"
+#docker exec finsight-postgres psql -U finsight -d finsight_db -c "SELECT symbol, price, ma5_signal, composite_score, recommendation FROM gold_symbol_snapshot;"
