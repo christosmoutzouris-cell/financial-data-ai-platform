@@ -22,3 +22,7 @@ spark_jobs/__pycache__/
 
 # Logs
 *.log
+dbt/dbt_packages/
+dbt/target/
+dbt/logs/
+.DS_Store
